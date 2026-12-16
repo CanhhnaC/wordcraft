@@ -25,6 +25,7 @@ use wordcraft_layout::para::ClKind;
 use wordcraft_layout::{DocLayout, LineEnd, ParaLayout, Placed};
 
 use craft::pages::ui::PlacedPage;
+use craft::ui::contract::RunDirection;
 use craft::pages::ui::access::{AccessBuilder, AccessDescriber, AccessNode, AccessPosition, BlockRole, MAX_RUN};
 
 /// Where floating pictures sit on a page, by (paragraph path, byte offset of the anchor character).
@@ -335,7 +336,13 @@ impl<'a, 'o> Walk<'a, 'o> {
                         } else {
                             Vec::new()
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect) else { return false };
+                        let direction = match at.turn {
+                            TextDirection::Down => RunDirection::TopToBottom,
+                            TextDirection::Up => RunDirection::BottomToTop,
+                            TextDirection::Horizontal if line.rtl => RunDirection::RightToLeft,
+                            TextDirection::Horizontal => RunDirection::LeftToRight,
+                        };
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, direction) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }

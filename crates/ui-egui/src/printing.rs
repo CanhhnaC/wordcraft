@@ -254,6 +254,7 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
         title: "WordCraft document".into(),
         options,
         driver_settings: None,
+        ..craft::print::Job::default()
     }
 }
 
