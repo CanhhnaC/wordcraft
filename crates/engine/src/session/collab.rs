@@ -13,7 +13,8 @@
 //!
 //! While a document is in a room, Undo and Redo take back this person's own changes through the
 //! room ([`Replica::undo`]): the snapshot history keeps labels, selections and the bookkeeping a
-//! failed command is rolled back with, but its documents are not swapped back.
+//! failed command is rolled back with. Its documents come back only where they are what the room
+//! gave back, or where nothing arrived since the step, so Undo alone in a room is snapshot Undo.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -192,8 +193,7 @@ impl Session {
         self.room().map(|c| c.replica.wanted()).unwrap_or_default()
     }
 
-    /// Hands a downloaded picture or file to the replica; it arrives in the model at the next
-    /// sync.
+    /// Hands a downloaded picture or file to the replica, and syncs so it reaches the model.
     pub fn collab_add_blob(&mut self, bytes: Vec<u8>) {
         if let Some(i) = self.room_index() {
             self.collab.rooms[i].replica.add_blob(bytes);
