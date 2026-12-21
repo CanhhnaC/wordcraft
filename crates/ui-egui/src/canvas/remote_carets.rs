@@ -1,5 +1,5 @@
 //! Other people's carets in a co-edited document: a bar in each person's colour where their caret
-//! is, with their name in a tab above it.
+//! is, with their name in a tab above it, and their selection shaded in that colour.
 
 use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PageBody;
@@ -12,12 +12,16 @@ use wordcraft_layout::DocLayout;
 
 use super::WordApp;
 
-/// Where one person's caret is drawn.
+/// Where one person's caret and selection are drawn.
 struct Mark {
     bar: [Pos2; 2],
+    selection: Vec<Rect>,
     color: Color32,
     name: String,
 }
+
+/// How much of a person's colour shades their selection.
+const SELECTION_ALPHA: u8 = 56;
 
 /// Paints the carets of the other people in the open document's room over the pages of `body`.
 pub(super) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) {
@@ -34,7 +38,12 @@ pub(super) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBo
             let x = (pr.rect.min.x + at.x * scale).round() + 0.5;
             let y0 = pr.rect.min.y + at.top * scale;
             let [r, g, b] = c.color;
-            Some(Mark { bar: [pos2(x, y0), pos2(x, y0 + at.height * scale)], color: Color32::from_rgb(r, g, b), name: c.name })
+            let selection = if c.anchor == c.head {
+                Vec::new()
+            } else {
+                super::screen_rects(&layout.selection_rects(&app.session.doc, &c.anchor, &c.head, app.session.page_hint), body.pages)
+            };
+            Some(Mark { bar: [pos2(x, y0), pos2(x, y0 + at.height * scale)], selection, color: Color32::from_rgb(r, g, b), name: c.name })
         })
         .collect();
     if !marks.is_empty() {
@@ -100,6 +109,11 @@ impl Component for RemoteCarets {
         let draw = ui.draw();
         let style = cx.style;
         for m in &self.marks {
+            let [r, g, b, _] = m.color.to_array();
+            let shade = DataColor::new(Color32::from_rgba_unmultiplied(r, g, b, SELECTION_ALPHA));
+            for rect in &m.selection {
+                draw.data_fill(&PaintShape::Rect(*rect, CornerRadius::ZERO), shade);
+            }
             let color = DataColor::new(m.color);
             draw.stroke(&PaintShape::Path(m.bar.to_vec()), StrokeWidth::Medium, color);
             let run = TextRun::new(m.name.as_str()).role(TypeRole::Caption).color(style.on_color);
