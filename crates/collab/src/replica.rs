@@ -418,6 +418,12 @@ impl Replica {
         &self.link
     }
 
+    /// Whether [`Replica::apply`] has anything to bring into the model: bytes the link received,
+    /// or content handed over with [`Replica::add_blob`].
+    pub fn has_pending(&self) -> bool {
+        self.link.has_pending() || !lock(&self.inbox).is_empty()
+    }
+
     pub fn peer(&self) -> u64 {
         self.link.peer()
     }

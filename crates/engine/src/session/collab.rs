@@ -27,6 +27,9 @@ pub use wordcraft_collab::{Caret, Link};
 /// Why an edit is refused in a room this person may only read.
 pub const COLLAB_READ_ONLY: &str = "You can view this document but not edit it in this room.";
 
+/// Told once when the room refers to pictures or files this copy has not been handed yet.
+const MEDIA_MISSING: &str = "Some pictures or files in this document have not arrived yet; they appear once they do.";
+
 /// Another person in the room: who they are, and where their caret was when they last said.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Participant {
@@ -51,6 +54,8 @@ pub(crate) struct CoEdit {
     stopped: Option<String>,
     read_only: bool,
     participants: Vec<Participant>,
+    /// The room refers to content this replica lacks, and people were told.
+    missing: bool,
 }
 
 /// The session's rooms, and the main check's switch.
@@ -115,7 +120,7 @@ impl Session {
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
         self.doc.kept = Default::default();
         self.reset_history();
-        self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new() });
+        self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
         self.verify_room("seed");
         Ok(())
     }
@@ -129,7 +134,8 @@ impl Session {
         let (replica, doc) = Replica::join(link).map_err(|e| e.to_string())?;
         self.set_document(doc);
         self.dirty = false;
-        self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new() });
+        self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
+        self.note_missing();
         self.verify_room("join");
         Ok(())
     }
@@ -273,7 +279,7 @@ impl Session {
                 Err(e) => return self.stop_room(i, &e),
             }
         }
-        if !self.collab.rooms[i].replica.link().has_pending() {
+        if !self.collab.rooms[i].replica.has_pending() {
             return;
         }
         let mut positions = self.held_positions();
@@ -284,6 +290,7 @@ impl Session {
                     self.take_remote(doc, positions);
                 }
                 self.collab.messages.extend(s.notices.into_iter().map(|n: Notice| n.message().to_string()));
+                self.note_missing();
                 self.verify_room("apply");
             }
             Err(e) => self.stop_room(i, &e),
@@ -300,6 +307,17 @@ impl Session {
         self.member = None;
         self.clamp_selection();
         self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// Tells people once when the open document refers to content that has not arrived.
+    fn note_missing(&mut self) {
+        let Some(i) = self.room_index() else { return };
+        let c = &mut self.collab.rooms[i];
+        let missing = !c.replica.wanted().is_empty();
+        if missing && !c.missing {
+            self.collab.messages.push(MEDIA_MISSING.to_string());
+        }
+        c.missing = missing;
     }
 
     fn stop_room(&mut self, i: usize, e: &Error) {

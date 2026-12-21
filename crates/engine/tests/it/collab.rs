@@ -273,6 +273,29 @@ const WORDS: [&str; 6] = ["a", "bc", "def ", "é", "\u{1f600}", "xyz "];
 
 /// One random step of one person: a command, an undo group, a rollback or an input method's
 /// replacement. Bytes from the others may arrive while an edit snapshot is alive.
+#[test]
+fn a_picture_shows_once_its_content_is_handed_over_and_people_are_told_until_then() {
+    let mut doc = Document::from_text("body");
+    doc.add_media(vec![1, 2, 3, 4], "png");
+    let mut a = Session::new(doc);
+    a.collab_set_verify(true);
+    a.collab_seed(CollabLink::new()).unwrap();
+    assert!(a.collab_take_local().is_some());
+    let mut b = join(&a);
+    assert!(b.doc.media.is_empty());
+    let told = b.collab_take_messages();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("have not arrived"), "{told:?}");
+    for (_, bytes) in a.collab_uploads() {
+        b.collab_add_blob(bytes.to_vec());
+    }
+    assert!(a.doc.same_content(&b.doc));
+    assert_eq!(b.collab_wanted(), Vec::<String>::new());
+    assert_eq!(b.collab_take_messages(), Vec::<String>::new());
+    clean(&mut a);
+    clean(&mut b);
+}
+
 fn random_step(s: &mut Session, rng: &mut Rng, mail: &mut Vec<Vec<u8>>) {
     match rng.below(14) {
         0..=3 => {
