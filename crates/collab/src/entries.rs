@@ -66,6 +66,9 @@ pub(crate) struct Known(HashMap<(&'static str, String), i64>);
 
 impl Known {
     pub(crate) fn put(&mut self, map_name: &'static str, map: &LoroMap, key: &str, json: &str, order: Option<i64>) -> Result<(), Error> {
+        if nesting(json) > MAX_NESTING {
+            return Err(Error::TooDeep);
+        }
         let base = self.0.get(&(map_name, key.to_string())).copied().unwrap_or(0);
         let mut items = vec![(JSON.to_string(), LoroValue::from(json)), (BASE.to_string(), LoroValue::I64(base))];
         if let Some(o) = order {
@@ -197,10 +200,48 @@ pub(crate) fn write_split(
     Ok(wrote)
 }
 
+/// The most arrays and objects nested in an entry, below what serde_json reads back (128).
+const MAX_NESTING: usize = 120;
+
+/// How deep the arrays and objects in `json` nest.
+fn nesting(json: &str) -> usize {
+    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for b in json.bytes() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nesting_counts_containers_but_not_brackets_in_strings() {
+        assert_eq!(nesting(r#"{"a":[1,{"b":"[[[{\"}"}]}"#), 3);
+        assert_eq!(nesting("12"), 0);
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        assert!(nesting(&deep) > MAX_NESTING);
+        assert!(serde_json::from_str::<serde_json::Value>(&deep).is_err(), "serde_json can't read it back");
+    }
 
     #[test]
     fn split_objects_join_back_with_their_arrays_in_order() {

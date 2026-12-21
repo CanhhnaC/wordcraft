@@ -6,7 +6,8 @@
 //! a restore, when a document is replaced, and whenever the host passes bytes in or ticks. It
 //! writes what the model changed (tagged with the undo step it belongs to), then imports and
 //! applies what arrived, unless a command is running or an [`EditSnapshot`](super::EditSnapshot)
-//! is alive (restoring it would also take back what arrived). An apply makes no undo step, moves
+//! is alive: restoring it would also take back what arrived, and what it takes back need never
+//! reach the room (nor clear the room's Redo). An apply makes no undo step, moves
 //! every held position with the text around it, and a failure in it leaves the model as it was
 //! and stops co-editing that document.
 //!
@@ -56,6 +57,8 @@ pub(crate) struct CoEdit {
 #[derive(Default)]
 pub(crate) struct Collab {
     rooms: Vec<CoEdit>,
+    /// The number the next undo step's changes are tagged with in a room.
+    next_step: i64,
     /// Cloned into every edit snapshot: while one is alive, nothing from the room is applied.
     hold: Arc<()>,
     /// Run the main check after every flush and apply, collecting what it finds.
@@ -74,6 +77,11 @@ impl Collab {
 
     fn held(&self) -> bool {
         Arc::strong_count(&self.hold) > 1
+    }
+
+    pub(crate) fn next_step(&mut self) -> i64 {
+        self.next_step += 1;
+        self.next_step
     }
 }
 
@@ -103,9 +111,9 @@ impl Session {
         if self.room().is_some() {
             return Err("This document is already co-edited.".into());
         }
-        self.doc.kept = Default::default();
         let mut replica = Replica::new(link);
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
+        self.doc.kept = Default::default();
         self.reset_history();
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new() });
         self.verify_room("seed");
@@ -219,21 +227,27 @@ impl Session {
             .collect()
     }
 
-    /// The undo step the model's changes belong to now.
+    /// The undo step the model's changes belong to now: none (0) before the first.
     fn collab_step(&self) -> i64 {
-        i64::try_from(self.undo_steps_so_far()).unwrap_or(i64::MAX).saturating_sub(1)
+        self.history.last().map_or(0, |u| u.step)
     }
 
     /// Writes the model's changes so far as part of the newest undo step, before a new step
-    /// starts: so each step's changes stay its own in the room's history.
+    /// starts: so each step's changes stay its own in the room's history. While Redo is on
+    /// offer, changes are no step's (a save's stamps): the room's Redo stays on offer too.
     pub(super) fn collab_boundary(&mut self, doc: Option<&Document>) {
         let step = self.collab_step();
         let Some(i) = self.room_index() else { return };
+        if self.collab.held() {
+            return;
+        }
         let c = &mut self.collab.rooms[i];
         if c.stopped.is_some() || c.read_only {
             return;
         }
-        if let Err(e) = c.replica.flush(doc.unwrap_or(&self.doc), step) {
+        let doc = doc.unwrap_or(&self.doc);
+        let done = if self.redo.is_empty() { c.replica.flush(doc, step) } else { c.replica.flush_aside(doc) };
+        if let Err(e) = done {
             self.stop_room(i, &e);
         }
     }
@@ -246,18 +260,20 @@ impl Session {
         let ids: Vec<u64> = std::iter::once(self.document_id).chain(self.others.iter().map(|d| d.document_id)).collect();
         self.collab.rooms.retain(|c| ids.contains(&c.doc));
         let Some(i) = self.room_index() else { return };
-        if self.collab.rooms[i].stopped.is_some() {
+        if self.collab.rooms[i].stopped.is_some() || self.collab.held() {
             return;
         }
         let step = self.collab_step();
         if !self.collab.rooms[i].read_only {
-            match self.collab.rooms[i].replica.flush(&self.doc, step) {
+            let replica = &mut self.collab.rooms[i].replica;
+            let done = if self.redo.is_empty() { replica.flush(&self.doc, step) } else { replica.flush_aside(&self.doc) };
+            match done {
                 Ok(true) => self.verify_room("flush"),
                 Ok(false) => {}
                 Err(e) => return self.stop_room(i, &e),
             }
         }
-        if self.collab.held() || !self.collab.rooms[i].replica.link().has_pending() {
+        if !self.collab.rooms[i].replica.link().has_pending() {
             return;
         }
         let mut positions = self.held_positions();
@@ -316,17 +332,21 @@ impl Session {
     }
 
     /// When the room put the document back to what the step's snapshot holds (nobody else
-    /// changed it meanwhile), the session goes back exactly as snapshot Undo does; otherwise
-    /// every position it holds follows the text instead.
+    /// changed it meanwhile), the session goes back exactly as snapshot Undo does, to the
+    /// snapshot itself; otherwise every position it holds follows the text instead.
     fn collab_travel(&mut self, i: usize, back: bool) -> bool {
-        if (back && self.history.is_empty()) || (!back && self.redo.is_empty()) || self.collab.rooms[i].read_only {
+        let list = if back { &self.history } else { &self.redo };
+        let Some(first) = list.last().map(|u| u.step) else { return false };
+        if self.collab.rooms[i].read_only {
             return false;
         }
-        let step = if back { self.collab_step() } else { self.collab_step() + 1 };
+        let below: Vec<i64> = list.iter().rev().skip(1).map(|u| u.step).collect();
+        let until = if back { i64::MAX } else { below.first().copied().unwrap_or(i64::MAX) };
+        let now = self.collab_step();
         let mut positions = self.held_positions();
         let mut doc = self.doc.clone();
         let replica = &mut self.collab.rooms[i].replica;
-        let done = if back { replica.undo(&mut doc, step, &mut positions) } else { replica.redo(&mut doc, step, &mut positions) };
+        let done = if back { replica.undo(&mut doc, first, &mut positions) } else { replica.redo(&mut doc, now, first..until, &mut positions) };
         let reached = match done {
             Ok(r) => r,
             Err(e) => {
@@ -335,14 +355,20 @@ impl Session {
             }
         };
         let before = std::mem::replace(&mut self.doc, doc);
-        let steps = match reached {
-            Some(r) if back && r < step => usize::try_from(step - r).unwrap_or(0).saturating_add(1),
-            Some(r) if !back && r > step => usize::try_from(r - step).unwrap_or(0).saturating_add(1),
-            _ => 1,
+        let steps = 1 + match reached {
+            Some(r) if back && r < first => below.iter().position(|s| *s <= r).map_or(0, |k| k + 1),
+            Some(r) if !back && r >= until => below.iter().take_while(|s| **s <= r).count(),
+            _ => 0,
         };
         let list = if back { &self.history } else { &self.redo };
-        let target = list.len().checked_sub(steps).and_then(|n| list.get(n));
-        let untouched = target.is_some_and(|u| u.doc.same_content(&self.doc));
+        let target = list.len().checked_sub(steps).and_then(|n| list.get(n)).map(|u| &u.doc);
+        let untouched = match target {
+            Some(d) if d.same_content(&self.doc) => {
+                self.doc = d.clone();
+                true
+            }
+            _ => false,
+        };
         for _ in 0..steps {
             let kept = Some(before.clone());
             if back {
@@ -467,13 +493,18 @@ impl Session {
 
     /// The typing tests' second run (`WORDCRAFT_COLLAB_TEST=1`): every new session co-edits
     /// its document in a room of its own, with the main check after every flush and apply
-    /// panicking on a difference, and Undo going through the room.
+    /// panicking on a difference, and Undo going through the room. A document nested deeper than
+    /// a room holds stays out of one.
     #[cfg(test)]
     pub(super) fn with_test_room(mut self) -> Session {
         if std::env::var_os("WORDCRAFT_COLLAB_TEST").is_some() {
-            self.collab_seed(Link::new()).expect("a test room");
-            self.collab.verify = true;
-            self.collab.panic_on_violation = true;
+            match self.collab_seed(Link::new()) {
+                Ok(()) => {
+                    self.collab.verify = true;
+                    self.collab.panic_on_violation = true;
+                }
+                Err(e) => assert_eq!(e, Error::TooDeep.to_string(), "a test room"),
+            }
         }
         self
     }

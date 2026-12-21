@@ -3,6 +3,7 @@
 //! what that touched.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,8 +23,8 @@ use crate::changes::Changes;
 use crate::entries::{self, Entry, Known, split, write_split};
 use crate::flat::Lookup;
 use crate::schema::{
-    BODY, COMMENTS, FILES, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY, SETTINGS, STYLES, SYSTEM_ORIGIN,
-    TABLES, part_root,
+    ASIDE_ORIGIN, BODY, COMMENTS, FILES, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY, SETTINGS, STYLES,
+    SYSTEM_ORIGIN, TABLES, part_root,
 };
 use crate::story::{Story, Writer};
 
@@ -378,9 +379,11 @@ impl Replica {
         }
         {
             let popped = popped.clone();
+            let step = step.clone();
             undo.set_on_pop(Some(Box::new(move |_, _, meta| {
                 if let LoroValue::I64(v) = meta.value {
                     lock(&popped).push(v);
+                    step.store(v, Ordering::Relaxed);
                 }
             })));
         }
@@ -443,6 +446,12 @@ impl Replica {
     pub fn flush(&mut self, doc: &Document, step: i64) -> Result<bool, Error> {
         self.step.store(step, Ordering::Relaxed);
         self.write(doc, LOCAL_ORIGIN)
+    }
+
+    /// Writes what `doc` changed since the last sync as no undo step: Undo never takes it back,
+    /// and what Undo and Redo hold stays as it was (a save's stamps while Redo is on offer).
+    pub fn flush_aside(&mut self, doc: &Document) -> Result<bool, Error> {
+        self.write(doc, ASIDE_ORIGIN)
     }
 
     fn write(&mut self, doc: &Document, origin: &str) -> Result<bool, Error> {
@@ -907,31 +916,31 @@ impl Replica {
         self.undo.can_undo()
     }
 
-    /// Undoes this replica's changes made as undo step `step` or later, then rebuilds `doc`.
-    /// Returns the earliest step whose changes were undone: an earlier one than `step` when the
-    /// later ones had nothing left to undo (others had changed or removed all of it).
+    /// Undoes this replica's changes made as undo step `step` or later (steps count up), then
+    /// rebuilds `doc`. Returns the earliest step whose changes were undone: an earlier one than
+    /// `step` when the later ones had nothing left to undo (others had changed or removed all of
+    /// it).
     pub fn undo(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos]) -> Result<Option<i64>, Error> {
         self.flush(doc, step)?;
-        self.travel(doc, step, positions, true)
+        self.travel(doc, step..i64::MAX, positions, true)
     }
 
-    /// Redoes the changes undo step `step` made, then rebuilds `doc`. Returns the latest step
-    /// redone.
-    pub fn redo(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos]) -> Result<Option<i64>, Error> {
+    /// Redoes the changes undone of the steps in `steps`, after writing what `doc` changed as
+    /// part of step `step`, then rebuilds `doc`. Returns the latest step redone.
+    pub fn redo(&mut self, doc: &mut Document, step: i64, steps: Range<i64>, positions: &mut [Pos]) -> Result<Option<i64>, Error> {
         self.flush(doc, step)?;
-        self.travel(doc, step, positions, false)
+        self.travel(doc, steps, positions, false)
     }
 
-    fn travel(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos], back: bool) -> Result<Option<i64>, Error> {
+    fn travel(&mut self, doc: &mut Document, steps: Range<i64>, positions: &mut [Pos], back: bool) -> Result<Option<i64>, Error> {
         let anchors: Vec<Anchor> = positions.iter().map(|p| self.anchor(p)).collect();
         lock(&self.popped).clear();
-        self.step.store(step, Ordering::Relaxed);
         self.capture.store(true, Ordering::Relaxed);
         let result = (|| -> Result<(), Error> {
             loop {
                 let top = if back { self.undo.top_undo_value() } else { self.undo.top_redo_value() };
                 let Some(LoroValue::I64(v)) = top else { return Ok(()) };
-                if (back && v < step) || (!back && v != step) {
+                if !steps.contains(&v) {
                     return Ok(());
                 }
                 let did = if back { self.undo.undo() } else { self.undo.redo() }.map_err(Error::loro)?;

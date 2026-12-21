@@ -238,6 +238,9 @@ pub(super) struct Undo {
     pub(super) edit_after: Option<Selection>,
     /// Whether this step replaced the whole body (`document.setText`).
     pub(super) replaces_body: bool,
+    /// What this step's changes are tagged with in a co-editing room: steps count up for the
+    /// session's life, so a step dropped or merged never lends its number to a later one.
+    pub(super) step: i64,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

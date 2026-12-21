@@ -58,3 +58,5 @@ pub(crate) fn part_root(id: u32, peer: u64) -> String {
 pub const LOCAL_ORIGIN: &str = "local";
 /// The origin of commits nobody should undo (seeding a room).
 pub(crate) const SYSTEM_ORIGIN: &str = "sys:seed";
+/// The origin of commits written outside any undo step, which leave Undo and Redo as they were.
+pub(crate) const ASIDE_ORIGIN: &str = "sys:aside";

@@ -38,6 +38,8 @@ pub enum Error {
     NotEmpty,
     /// Something panicked while reading or writing; the model was left as it was.
     Panic,
+    /// The document nests tables or objects deeper than a room can hold.
+    TooDeep,
 }
 
 impl Error {
@@ -53,6 +55,7 @@ impl fmt::Display for Error {
             Error::Schema(v) => write!(f, "the room was written by a newer WordCraft (schema {v})"),
             Error::NotEmpty => write!(f, "the room already holds a document"),
             Error::Panic => write!(f, "co-editing hit an internal error"),
+            Error::TooDeep => write!(f, "the document nests tables or objects deeper than co-editing can hold"),
         }
     }
 }

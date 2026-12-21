@@ -30,6 +30,7 @@ impl Session {
         }
         self.collab_boundary(None);
         self.typing_open = label == "Typing";
+        let step = self.collab.next_step();
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc: self.doc.clone(),
@@ -41,6 +42,7 @@ impl Session {
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
+            step,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -83,6 +85,7 @@ impl Session {
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {
         self.collab_boundary(Some(&doc));
+        let step = self.collab.next_step();
         if let Some(prev) = self.history.last_mut() {
             let u = Arc::make_mut(prev);
             if u.edit_before.is_some() {
@@ -100,6 +103,7 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
+            step,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -321,6 +325,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            step: u.step,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -370,6 +375,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            step: u.step,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
