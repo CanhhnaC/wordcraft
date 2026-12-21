@@ -410,3 +410,78 @@ fn three_sessions_converge_whatever_they_run_and_however_bytes_arrive() {
         converge(seed_value);
     }
 }
+
+/// `doc` seeded into a room and read back by someone who joins it, pictures handed over.
+fn through_a_room(doc: &Document) -> Result<Document, String> {
+    use wordcraft_engine::collab::{Link, Replica};
+    let mut seeder = Replica::new(Link::new());
+    seeder.seed(doc).map_err(|e| e.to_string())?;
+    let link = Link::new();
+    link.receive(&seeder.link().snapshot().map_err(|e| e.to_string())?);
+    let (mut joiner, _) = Replica::join(link).map_err(|e| e.to_string())?;
+    for (_, bytes) in seeder.take_uploads() {
+        joiner.add_blob(bytes.to_vec());
+    }
+    let mut joined = joiner.synced().clone();
+    joiner.apply(&mut joined, &mut []).map_err(|e| e.to_string())?;
+    Ok(joined)
+}
+
+/// The schema gate (§8): a file opened, sent through a room and saved is the file opened and
+/// saved, over the validator's calibration set and the built-in documents saved in each format
+/// that writes what it read. Markup kept from an `.odt` (what only that writer uses) does not
+/// cross a room, so those files are measured, not held to it.
+#[test]
+fn a_file_through_a_room_saves_as_it_does_without_one() {
+    use wordcraft_engine::io::{open_bytes, save_bytes};
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let calibration = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../validate/corpus/calibration");
+    let mut names: Vec<_> = std::fs::read_dir(&calibration).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    names.sort();
+    for p in names {
+        files.push((p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()));
+    }
+    let built_in = [
+        ("sample", wordcraft_engine::sample::sample_document()),
+        ("letter", wordcraft_engine::sample::letter()),
+        ("resume", wordcraft_engine::sample::resume()),
+        ("report", wordcraft_engine::sample::report()),
+    ];
+    for (name, doc) in &built_in {
+        for ext in ["docx", "odt", "rtf"] {
+            let file = format!("{name}.{ext}");
+            files.push((file.clone(), save_bytes(&file, doc).unwrap()));
+        }
+    }
+    let (mut checked, mut kept_drift, mut failures) = (0, Vec::new(), Vec::new());
+    for (name, bytes) in &files {
+        let Ok(doc) = open_bytes(name, bytes) else { continue };
+        checked += 1;
+        let direct = save_bytes(name, &doc).unwrap();
+        let joined = match through_a_room(&doc) {
+            Ok(d) => d,
+            Err(e) => {
+                failures.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if !joined.same_content(&doc) {
+            failures.push(format!("{name}: the model read from the room differs"));
+            continue;
+        }
+        if save_bytes(name, &joined).unwrap() == direct {
+            continue;
+        }
+        let mut forgotten = doc.clone();
+        forgotten.kept.clear();
+        if save_bytes(name, &forgotten).unwrap() == save_bytes(name, &joined).unwrap() {
+            kept_drift.push(name.clone());
+        } else {
+            failures.push(format!("{name}: the saved file differs"));
+        }
+    }
+    eprintln!("schema gate: {checked} files opened, {} differ only by markup kept from the file: {kept_drift:?}", kept_drift.len());
+    assert!(checked >= 30, "{checked}");
+    assert!(kept_drift.iter().all(|n| n.ends_with(".odt")), "{kept_drift:?}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
