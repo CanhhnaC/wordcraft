@@ -695,3 +695,13 @@ fn several_people_undoing_and_redoing_only_ever_move_their_own_changes() {
         multi_undo(s);
     }
 }
+
+#[test]
+fn a_participants_name_is_cut_to_a_sane_length() {
+    let a = seed("x");
+    let mut b = join(&a);
+    b.collab_set_participant("p1", &"n".repeat(5000), [1, 2, 3], &[]);
+    b.collab_remove_participant("p1");
+    let told = b.collab_take_presence_events();
+    assert!(matches!(&told[..], [wordcraft_engine::PresenceEvent::Left { name }] if name.chars().count() == 64), "{told:?}");
+}

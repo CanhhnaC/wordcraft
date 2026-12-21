@@ -255,6 +255,9 @@ impl Lookup for Maps<'_> {
 /// How many of a person's changes the room can take back: Loro's own bound on the undo stack.
 pub const MAX_UNDO_STEPS: usize = 20_000;
 
+/// The most characters one story (the body, a note, a text box) may hold when read from the room.
+pub const MAX_STORY_CHARS: usize = 20_000_000;
+
 const REST_FIELDS: [&str; 8] = ["lastSection", "revisions", "core", "sources", "customProps", "footnoteSeparators", "endnoteSeparators", "glossary"];
 
 fn rest_value(doc: &Document) -> Value {
@@ -349,6 +352,7 @@ pub struct Replica {
     /// How many of the room's redo items, from the bottom, are no step's any more: the session
     /// dropped its Redo after a step that changed nothing (a change would have dropped them).
     redo_dead: usize,
+    story_limit: usize,
     blobs: Blobs,
     next_id: u64,
     _sub: Subscription,
@@ -407,6 +411,7 @@ impl Replica {
             popped,
             undo,
             redo_dead: 0,
+            story_limit: MAX_STORY_CHARS,
             blobs: Blobs::default(),
             next_id: 0,
             _sub: sub,
@@ -690,6 +695,9 @@ impl Replica {
             }
             let story = self.stories.entry(story_key).or_insert_with(|| Story::new(root.clone()));
             let text = d.get_text(root.as_str());
+            if text.len_unicode() > self.story_limit {
+                return Err(Error::TooBig);
+            }
             let blocks = match story_key {
                 StoryRef::Body => &mut doc.body,
                 StoryRef::Part(id) => match doc.parts.get_mut(&id) {
@@ -973,6 +981,11 @@ impl Replica {
     /// [`MAX_UNDO_STEPS`]). For hosts with less memory, and for tests of the cap.
     pub fn set_undo_limit(&mut self, steps: usize) {
         self.undo.set_max_undo_steps(steps.min(MAX_UNDO_STEPS));
+    }
+
+    /// Refuses (stopping co-editing) stories longer than `chars` read from the room.
+    pub fn set_story_limit(&mut self, chars: usize) {
+        self.story_limit = chars.min(MAX_STORY_CHARS);
     }
 
     /// Whether the room has anything this replica could undo.

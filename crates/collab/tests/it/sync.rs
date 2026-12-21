@@ -420,3 +420,18 @@ fn every_entry_two_people_change_at_once_leaves_a_notice() {
     let told = |p: &Peer| p.notices.contains(&Notice::Document);
     assert!(told(&a) || told(&b), "a document setting or style changed at once is told");
 }
+
+#[test]
+fn a_story_longer_than_the_limit_is_refused_not_read() {
+    let mut a = Peer::seed(Document::from_text("short"));
+    let mut b = Peer::join(&a);
+    b.r.set_story_limit(100);
+    a.edit(|d| {
+        d.insert_text(&at(0, 5), &"x".repeat(200), &plain()).unwrap();
+    });
+    let bytes = a.take();
+    b.r.link().receive(&bytes);
+    let mut doc = b.doc.clone();
+    assert_eq!(b.r.apply(&mut doc, &mut []).unwrap_err(), wordcraft_collab::Error::TooBig);
+    assert_eq!(text(&b.doc), ["short"]);
+}

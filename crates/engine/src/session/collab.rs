@@ -87,6 +87,9 @@ pub struct RemoteCaret {
     pub anchor: Pos,
 }
 
+/// Longest participant name kept: a peer's own claim, shown and announced as is.
+const MAX_NAME_CHARS: usize = 64;
+
 /// Someone coming or going in the open document's room, for a screen reader (what the canvas
 /// draws for sighted people, carets with names, has no text of its own).
 #[derive(Clone, Debug, PartialEq)]
@@ -292,7 +295,7 @@ impl Session {
     pub fn collab_set_participant(&mut self, id: &str, name: &str, color: [u8; 3], presence: &[u8]) {
         let Some(i) = self.room_index() else { return };
         let list = &mut self.collab.rooms[i].participants;
-        let p = Participant { id: id.to_string(), name: name.to_string(), color, presence: presence.to_vec() };
+        let p = Participant { id: id.to_string(), name: name.chars().take(MAX_NAME_CHARS).collect(), color, presence: presence.to_vec() };
         match list.iter_mut().find(|q| q.id == id) {
             Some(q) => *q = p,
             None => {
