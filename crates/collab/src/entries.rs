@@ -15,7 +15,6 @@ const ORDER: &str = "o";
 
 /// The most JSON nodes in one entry (a table with every cell and property counts them all).
 const MAX_NODES: usize = 2_000_000;
-/// The longest string in an entry.
 const MAX_STRING: usize = 4 << 20;
 
 /// Whether a value from the room is within what the model can hold without harm: every

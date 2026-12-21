@@ -1,4 +1,4 @@
-//! The names a room's Loro document uses (schema 2, D11).
+//! The names a room's Loro document uses.
 //!
 //! ```text
 //! meta (Map)        schema

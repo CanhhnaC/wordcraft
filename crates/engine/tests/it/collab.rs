@@ -585,8 +585,7 @@ fn pictures_added_at_once_by_two_people_get_their_own_names() {
 }
 
 /// Tokens a person types are made of characters no other token has, so a whole-token insert
-/// cannot be aligned with a neighbour's characters (a limit of diffing text without the caret:
-/// see the phase 6 report).
+/// cannot be aligned with a neighbour's characters (a limit of diffing text without the caret).
 fn token(who: usize, n: usize) -> String {
     let unique = char::from_u32(0x4e00 + (who * 1000 + n) as u32).unwrap();
     format!("{}{unique}", ['A', 'B', 'C'][who])
