@@ -22,7 +22,7 @@ fn a_docx_seeds_a_room_at_schema_1() {
     let got = import(&file, &Limits::default()).unwrap();
     assert_eq!(got.schema, 1);
     assert_eq!(SCHEMA, 1);
-    let doc = open(&got.snapshot).unwrap();
+    let doc = open(&got.snapshot, &got.media).unwrap();
     assert_eq!(text(&doc), ["Title", "First paragraph", "Second paragraph"]);
 }
 
@@ -30,7 +30,7 @@ fn a_docx_seeds_a_room_at_schema_1() {
 fn an_odt_seeds_a_room() {
     let file = wordcraft_formats::odt::export(&sample()).unwrap();
     let got = import(&file, &Limits::default()).unwrap();
-    let doc = open(&got.snapshot).unwrap();
+    let doc = open(&got.snapshot, &got.media).unwrap();
     assert_eq!(text(&doc), ["Title", "First paragraph", "Second paragraph"]);
 }
 
@@ -42,11 +42,11 @@ fn the_snapshot_is_what_a_persons_seed_writes() {
     let theirs = {
         let mut r2 = Replica::new(Link::new());
         r2.seed(&by_hand).unwrap();
-        r2.embed_uploads().unwrap();
-        open(&r2.link().snapshot().unwrap()).unwrap()
+        let media = r2.take_uploads();
+        open(&r2.link().snapshot().unwrap(), &media).unwrap()
     };
     let ours = import(&file, &Limits::default()).unwrap();
-    assert!(open(&ours.snapshot).unwrap().same_content(&theirs));
+    assert!(open(&ours.snapshot, &ours.media).unwrap().same_content(&theirs));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn export_gives_back_a_docx_with_the_rooms_text() {
     let _ = doc;
     let snapshot = replica.link().snapshot().unwrap();
 
-    let out = export(&snapshot, &Limits::default()).unwrap();
+    let out = export(&snapshot, &got.media, &Limits::default()).unwrap();
     let back = wordcraft_docx::read(&out).unwrap();
     assert_eq!(text(&back), ["Title", "First paragraph and more", "Second paragraph"]);
 }
@@ -82,9 +82,9 @@ fn the_calibration_corpus_goes_in_and_comes_out() {
         let bytes = std::fs::read(&path).unwrap();
         let Ok(read) = wordcraft_docx::read(&bytes) else { continue };
         let got = import(&bytes, &Limits::default()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        assert!(open(&got.snapshot).unwrap().same_content(&read), "{}: the room differs from the file", path.display());
+        assert!(open(&got.snapshot, &got.media).unwrap().same_content(&read), "{}: the room differs from the file", path.display());
         with_files += usize::from(!read.media.is_empty() || !read.passthrough.is_empty());
-        export(&got.snapshot, &Limits::default()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        export(&got.snapshot, &got.media, &Limits::default()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         ran += 1;
     }
     assert!(ran > 5, "only {ran} files ran");
@@ -95,7 +95,7 @@ fn the_calibration_corpus_goes_in_and_comes_out() {
 fn something_that_is_not_a_package_is_refused() {
     assert_eq!(import(b"hello world, not a zip", &Limits::default()).err(), Some(Error::UnknownFormat));
     assert!(matches!(import(b"PK\x03\x04garbage garbage", &Limits::default()), Err(Error::Read(_))));
-    assert!(matches!(export(b"not loro", &Limits::default()), Err(Error::Room(_))));
+    assert!(matches!(export(b"not loro", &[], &Limits::default()), Err(Error::Room(_))));
 }
 
 #[test]
@@ -147,4 +147,31 @@ fn craft_zip_bomb() -> Vec<u8> {
         zip.finish().unwrap();
     }
     out
+}
+
+#[test]
+fn export_names_a_picture_the_store_lacks_instead_of_dropping_it() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../validate/corpus/calibration");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|x| x != "docx") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(got) = import(&bytes, &Limits::default()) else { continue };
+        if got.media.is_empty() {
+            continue;
+        }
+        let mut refs = wordcraft_headless::media_refs(&got.snapshot).unwrap();
+        refs.sort();
+        let mut held: Vec<String> = got.media.iter().map(|(h, _)| h.clone()).collect();
+        held.sort();
+        held.dedup();
+        assert_eq!(refs, held, "{}: the room refers to what the file held", path.display());
+        let err = export(&got.snapshot, &[], &Limits::default()).unwrap_err();
+        assert!(matches!(err, Error::MissingMedia(ref m) if m.len() == held.len()), "{err}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no corpus file carried media");
 }

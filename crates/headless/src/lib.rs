@@ -10,10 +10,11 @@
 //! call in a process of its own with a memory limit (collab-server does), since a deadline can
 //! only abandon a call that does not return, not stop it.
 //!
-//! Pictures and embedded files are content hashes in a room, and a person's session sends their
-//! bytes outside it. A server has no such channel, so a room made here carries the bytes inside
-//! it (`blobs`, see [`wordcraft_collab::Replica::embed_uploads`]); every session that joins reads
-//! them from there, and an export writes them.
+//! Pictures and embedded files are content hashes in a room; their bytes live outside it, in the
+//! server's media store. [`import`] hands back the bytes it took out of the file, by hash, for the
+//! server to store before the room opens. [`media_refs`] lists the hashes a snapshot refers to,
+//! and [`export`] needs the bytes of every one of them: a missing one is an error, never a
+//! picture left out.
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -49,6 +50,7 @@ pub enum Error {
     TooBig(String),
     Timeout(Duration),
     Room(String),
+    MissingMedia(Vec<String>),
     Write(String),
     Panic,
 }
@@ -61,6 +63,7 @@ impl std::fmt::Display for Error {
             Error::TooBig(e) => write!(f, "the document is too large: {e}"),
             Error::Timeout(d) => write!(f, "gave up after {d:?}"),
             Error::Room(e) => write!(f, "{e}"),
+            Error::MissingMedia(h) => write!(f, "the store lacks {} picture or file(s) the room refers to: {}", h.len(), h.join(", ")),
             Error::Write(e) => write!(f, "could not write the file: {e}"),
             Error::Panic => write!(f, "internal error"),
         }
@@ -73,6 +76,8 @@ impl std::error::Error for Error {}
 pub struct Imported {
     pub snapshot: Vec<u8>,
     pub schema: u32,
+    /// The bytes of every picture and kept package part the room refers to, by SHA-256.
+    pub media: Vec<(String, Arc<Vec<u8>>)>,
 }
 
 /// The kind of package a file is, from its first bytes and its `mimetype` entry.
@@ -143,26 +148,47 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
         doc.kept = Default::default();
         let mut replica = Replica::new(Link::new());
         replica.seed(&doc).map_err(|e| Error::Room(e.to_string()))?;
-        replica.embed_uploads().map_err(|e| Error::Room(e.to_string()))?;
         let snapshot = replica.link().snapshot().map_err(|e| Error::Room(e.to_string()))?;
-        Ok(Imported { snapshot, schema: SCHEMA })
+        let media = replica.take_uploads();
+        Ok(Imported { snapshot, schema: SCHEMA, media })
     })
 }
 
-pub fn open(snapshot: &[u8]) -> Result<Document, Error> {
+fn join(snapshot: &[u8]) -> Result<(Replica, Document), Error> {
     let link = Link::new();
     link.receive(snapshot);
-    Replica::join(link).map(|(_, doc)| doc).map_err(|e| Error::Room(e.to_string()))
+    Replica::join(link).map_err(|e| Error::Room(e.to_string()))
 }
 
-pub fn export(snapshot: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
+/// The hashes of the pictures and files a snapshot refers to.
+pub fn media_refs(snapshot: &[u8]) -> Result<Vec<String>, Error> {
+    Ok(join(snapshot)?.0.wanted())
+}
+
+/// Reads a room's snapshot into a model, given the bytes of what it refers to by hash.
+pub fn open(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<Document, Error> {
+    let (mut replica, mut doc) = join(snapshot)?;
+    for (_, bytes) in media {
+        replica.add_blob(bytes.as_ref().clone());
+    }
+    replica.apply(&mut doc, &mut []).map_err(|e| Error::Room(e.to_string()))?;
+    let missing = replica.wanted();
+    if !missing.is_empty() {
+        return Err(Error::MissingMedia(missing));
+    }
+    Ok(doc)
+}
+
+/// Writes a room's snapshot as a `.docx`. Every hash the room refers to must be in `media`.
+pub fn export(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)], limits: &Limits) -> Result<Vec<u8>, Error> {
     if snapshot.len() > limits.max_input {
         return Err(Error::TooBig(format!("{} bytes, more than {}", snapshot.len(), limits.max_input)));
     }
     let snapshot = snapshot.to_vec();
+    let media = media.to_vec();
     let limits = *limits;
     bounded(&limits, move || {
-        let doc = open(&snapshot)?;
+        let doc = open(&snapshot, &media)?;
         check_size(&doc, &limits)?;
         wordcraft_docx::write(&doc).map_err(|e| Error::Write(e.to_string()))
     })

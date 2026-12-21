@@ -10,7 +10,6 @@
 //! styles, numbering, settings, comments (Map)   one entry per style, list, setting, comment
 //! media, files (Map)   media key or kept part name -> SHA-256 of bytes held outside the document
 //! rest (Map)        every other field of the document, whole
-//! blobs (Map)       content hash -> bytes, only in a room a server seeded from a file
 //! ```
 //!
 //! In a story, a paragraph break is the character [`BREAK`] with the mark [`K_BREAK`]; it carries
@@ -34,9 +33,6 @@ pub(crate) const COMMENTS: &str = "comments";
 pub(crate) const MEDIA: &str = "media";
 pub(crate) const FILES: &str = "files";
 pub(crate) const REST: &str = "rest";
-/// Content hash to bytes, for a room a server made from a file. Optional: a room without it
-/// carries content by hash alone, outside the document.
-pub(crate) const EMBEDDED: &str = "blobs";
 
 /// The maps whose entries are whole JSON values, last writer wins per entry.
 /// Ends a paragraph in a story's text.
