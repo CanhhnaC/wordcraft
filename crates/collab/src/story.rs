@@ -104,6 +104,13 @@ impl Story {
         if prefix == old.len() && prefix == new.len() {
             return Ok(false);
         }
+        while prefix > 0 && matches!(&*old[prefix - 1], Block::Para(_)) {
+            let end = self.start_of(prefix);
+            if flat::tokens(&slice(text, end - 1, end)?).0.first() == Some(&Tok::Break) {
+                break;
+            }
+            prefix -= 1;
+        }
         let start = self.start_of(prefix);
         let old_end = start + self.spans[prefix..old.len() - suffix].iter().map(|&s| s as usize).sum::<usize>();
         let (old_toks, old_ids) = flat::tokens(&slice(text, start, old_end)?);
