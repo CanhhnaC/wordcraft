@@ -12,7 +12,7 @@ use crate::{CmdError, ImeEditOutcome, Registry};
 
 mod documents;
 mod views;
-pub use collab::{COLLAB_READ_ONLY, Caret, Link as CollabLink, Participant, RemoteCaret};
+pub use collab::{COLLAB_READ_ONLY, Caret, Link as CollabLink, Participant, PresenceEvent, RemoteCaret, RoomMessage, StopReason};
 pub use documents::{DocInfo, DocState};
 use documents::{document_id_mark, next_document_id, untitled_name};
 pub use views::WindowView;

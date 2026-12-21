@@ -24,6 +24,9 @@
 //! - `wordcraft:collab-wanted`: replies with the content hashes the document refers to that are
 //!   not here yet.
 //! - `wordcraft:collab-blob` `{ bytes }`: one of them, fetched by the page.
+//! - `wordcraft:collab-compact`: the page says this person is alone in the room, so the table and
+//!   object entries nothing refers to any more can go (nothing is deleted while this person can
+//!   still undo or redo).
 //!
 //! To the page: `wordcraft:collab-local` when changes wait to be taken,
 //! `wordcraft:collab-presence-changed` when the caret moved, and `wordcraft:collab-media` when
@@ -52,6 +55,7 @@ const SAVED: &str = "wordcraft:collab-saved";
 const UPLOADS: &str = "wordcraft:collab-uploads";
 const WANTED: &str = "wordcraft:collab-wanted";
 const BLOB: &str = "wordcraft:collab-blob";
+const COMPACT: &str = "wordcraft:collab-compact";
 const LOCAL: &str = "wordcraft:collab-local";
 const PRESENCE_CHANGED: &str = "wordcraft:collab-presence-changed";
 const MEDIA: &str = "wordcraft:collab-media";
@@ -83,6 +87,7 @@ struct State {
     wanted: Vec<String>,
     /// Content the page fetched, for the next frame.
     blobs: Vec<Vec<u8>>,
+    compact: bool,
 }
 
 impl State {
@@ -112,7 +117,7 @@ impl Collab {
                 Err(e) => log::warn!("{kind}: {e}"),
             }
         });
-        for kind in [START, SCHEMA_ASKED, VERSION, IMPORT, TAKE, PRESENCE, PEER, READ_ONLY, SAVED, UPLOADS, WANTED, BLOB] {
+        for kind in [START, SCHEMA_ASKED, VERSION, IMPORT, TAKE, PRESENCE, PEER, READ_ONLY, SAVED, UPLOADS, WANTED, BLOB, COMPACT] {
             if let Err(e) = target.add_event_listener_with_callback(kind, on_event.as_ref().unchecked_ref()) {
                 log::warn!("{kind}: {e:?}");
             }
@@ -153,6 +158,7 @@ impl Collab {
             }
             WANTED => reply(detail, &state.wanted.iter().map(|h| JsValue::from_str(h)).collect::<js_sys::Array>())?,
             BLOB => state.blobs.push(bytes(detail, MAX_UPDATE_BYTES)?),
+            COMPACT => state.compact = true,
             _ => {}
         }
         Ok(())
@@ -191,6 +197,10 @@ impl Collab {
         }
         for b in std::mem::take(&mut state.blobs) {
             app.session.collab_add_blob(b);
+        }
+        if std::mem::take(&mut state.compact) {
+            let removed = app.session.collab_collect_orphans();
+            log::debug!("collab: {removed} unused entries removed");
         }
     }
 

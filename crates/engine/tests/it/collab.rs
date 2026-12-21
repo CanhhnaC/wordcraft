@@ -583,3 +583,116 @@ fn pictures_added_at_once_by_two_people_get_their_own_names() {
     clean(&mut a);
     clean(&mut b);
 }
+
+/// Tokens a person types are made of characters no other token has, so a whole-token insert
+/// cannot be aligned with a neighbour's characters (a limit of diffing text without the caret:
+/// see the phase 6 report).
+fn token(who: usize, n: usize) -> String {
+    let unique = char::from_u32(0x4e00 + (who * 1000 + n) as u32).unwrap();
+    format!("{}{unique}", ['A', 'B', 'C'][who])
+}
+
+fn tokens(s: &Session, who: char) -> Vec<String> {
+    let mut t: Vec<String> = body(s).split_whitespace().filter(|w| w.starts_with(who)).map(str::to_owned).collect();
+    t.sort();
+    t
+}
+fn settle(peers: &mut [Session]) {
+    for _ in 0..3 {
+        for p in 0..peers.len() {
+            if let Some(bytes) = peers[p].collab_take_local() {
+                for (q, o) in peers.iter_mut().enumerate() {
+                    if q != p {
+                        o.collab_receive(&bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The multi-person undo property: whatever order several people type, undo and redo in, Undo
+/// takes back only the undoing person's own tokens, everyone converges, and Redo brings back
+/// exactly what that person's Undo took.
+fn multi_undo(seed_value: u64) {
+    let mut rng = Rng(seed_value);
+    let first = seed("start ");
+    let second = join(&first);
+    let third = join(&first);
+    let mut peers = vec![first, second, third];
+    let names = ['A', 'B', 'C'];
+    let mut count = [0usize; 3];
+    for _ in 0..40 {
+        let p = rng.below(3);
+        let op = rng.below(6);
+        match op {
+            0..=2 => {
+                let at = if rng.below(2) == 0 { "caret.docStart" } else { "caret.docEnd" };
+                run(&mut peers[p], at, json!({}));
+                count[p] += 1;
+                run(&mut peers[p], "text.insert", json!({"text": format!("{} ", token(p, count[p]))}));
+            }
+            3 => {
+                let _ = peers[p].run("edit.undo", &json!({}));
+            }
+            4 => {
+                let _ = peers[p].run("edit.redo", &json!({}));
+            }
+            _ => {}
+        }
+        if rng.below(2) == 0 {
+            settle(&mut peers);
+        }
+    }
+    settle(&mut peers);
+    for p in 1..3 {
+        assert!(peers[0].doc.same_content(&peers[p].doc), "seed {seed_value}: converge");
+    }
+    let who = rng.below(3);
+    for _ in 0..200 {
+        let was = body(&peers[who]);
+        let _ = peers[who].run("edit.redo", &json!({}));
+        settle(&mut peers);
+        if body(&peers[who]) == was {
+            break;
+        }
+    }
+    let before: Vec<Vec<String>> = names.iter().map(|n| tokens(&peers[0], *n)).collect();
+    for _ in 0..200 {
+        let was = body(&peers[who]);
+        let _ = peers[who].run("edit.undo", &json!({}));
+        settle(&mut peers);
+        if body(&peers[who]) == was {
+            break;
+        }
+    }
+    assert_eq!(tokens(&peers[0], names[who]), Vec::<String>::new(), "seed {seed_value}: all of {}'s own tokens undone", names[who]);
+    for o in 0..3 {
+        if o != who {
+            assert_eq!(tokens(&peers[0], names[o]), before[o], "seed {seed_value}: {} untouched by {}'s Undo", names[o], names[who]);
+        }
+    }
+    for p in 1..3 {
+        assert!(peers[0].doc.same_content(&peers[p].doc), "seed {seed_value}: converge after undo");
+    }
+    for _ in 0..200 {
+        let was = body(&peers[who]);
+        let _ = peers[who].run("edit.redo", &json!({}));
+        settle(&mut peers);
+        if body(&peers[who]) == was {
+            break;
+        }
+    }
+    assert_eq!(tokens(&peers[0], names[who]), before[who], "seed {seed_value}: Redo brings back what Undo took");
+    for p in &mut peers {
+        clean(p);
+    }
+}
+
+#[test]
+fn several_people_undoing_and_redoing_only_ever_move_their_own_changes() {
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    for s in 0..seeds {
+        multi_undo(s);
+    }
+}

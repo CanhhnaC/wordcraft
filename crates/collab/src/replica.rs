@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use loro::cursor::{Cursor, Side};
 use loro::event::{Diff, DiffEvent};
 use loro::{
-    ContainerID, EventTriggerKind, ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig, StyleConfigMap, Subscription, UndoItemMeta,
-    UndoManager,
+    ContainerID, EventTriggerKind, ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig, StyleConfigMap, Subscription, TextDelta,
+    UndoItemMeta, UndoManager,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,8 +23,8 @@ use crate::changes::Changes;
 use crate::entries::{self, Entry, Known, split, write_split};
 use crate::flat::Lookup;
 use crate::schema::{
-    ASIDE_ORIGIN, BODY, COMMENTS, FILES, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY, SETTINGS, STYLES,
-    SYSTEM_ORIGIN, TABLES, part_root,
+    ASIDE_ORIGIN, BODY, COMMENTS, FILES, K_OBJECT, K_TABLE, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY,
+    SETTINGS, STYLES, SYSTEM_ORIGIN, TABLES, part_root,
 };
 use crate::story::{Story, Writer};
 
@@ -242,16 +242,19 @@ struct Maps<'a>(&'a LoroDoc);
 impl Lookup for Maps<'_> {
     fn table(&self, id: &str) -> Option<Table> {
         let e = entries::read(&self.0.get_map(TABLES).get(id)?)?;
-        serde_json::from_str(&e.json).ok()
+        entries::parse(&e.json)
     }
 
     fn object(&self, id: &str) -> Option<InlineObject> {
         let e = entries::read(&self.0.get_map(OBJECTS).get(id)?)?;
-        serde_json::from_str(&e.json).ok()
+        entries::parse(&e.json)
     }
 }
 
 /// The fields of [`Document`] kept whole in the `rest` map, by their JSON names.
+/// How many of a person's changes the room can take back: Loro's own bound on the undo stack.
+pub const MAX_UNDO_STEPS: usize = 20_000;
+
 const REST_FIELDS: [&str; 8] = ["lastSection", "revisions", "core", "sources", "customProps", "footnoteSeparators", "endnoteSeparators", "glossary"];
 
 fn rest_value(doc: &Document) -> Value {
@@ -312,6 +315,9 @@ fn part_json(part: &Part, root: &str) -> String {
 
 fn read_part(e: &Entry) -> Option<(PartKind, TextBody, String)> {
     let v: Value = serde_json::from_str(&e.json).ok()?;
+    if !entries::sane(&v) {
+        return None;
+    }
     let kind = serde_json::from_value(v.get("kind")?.clone()).ok()?;
     let body = v.get("body").and_then(|b| serde_json::from_value(b.clone()).ok()).unwrap_or_default();
     let root = v.get("root")?.as_str()?.to_string();
@@ -371,7 +377,7 @@ impl Replica {
         let popped = Arc::new(Mutex::new(Vec::new()));
         let mut undo = UndoManager::new(&link.doc);
         undo.set_merge_interval(0);
-        undo.set_max_undo_steps(20_000);
+        undo.set_max_undo_steps(MAX_UNDO_STEPS);
         undo.add_exclude_origin_prefix("sys:");
         {
             let step = step.clone();
@@ -757,7 +763,7 @@ impl Replica {
             COMMENTS => {
                 for key in &keys {
                     let Ok(id) = key.parse::<u32>() else { continue };
-                    match map.get(key).as_ref().and_then(entries::read).and_then(|e| serde_json::from_str::<Comment>(&e.json).ok()) {
+                    match map.get(key).as_ref().and_then(entries::read).and_then(|e| entries::parse::<Comment>(&e.json)) {
                         Some(c) => doc.comments.insert(id, c),
                         None => doc.comments.remove(&id),
                     };
@@ -827,7 +833,7 @@ impl Replica {
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
         for (key, e) in entries::all(&d.get_map(COMMENTS)) {
-            if let (Ok(id), Ok(c)) = (key.parse::<u32>(), serde_json::from_str::<Comment>(&e.json)) {
+            if let (Ok(id), Ok(c)) = (key.parse::<u32>(), entries::parse::<Comment>(&e.json).ok_or(())) {
                 doc.comments.insert(id, c);
             }
         }
@@ -858,7 +864,7 @@ impl Replica {
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
         for (key, e) in entries::all(&d.get_map(COMMENTS)) {
-            if let (Ok(id), Ok(c)) = (key.parse::<u32>(), serde_json::from_str::<Comment>(&e.json)) {
+            if let (Ok(id), Ok(c)) = (key.parse::<u32>(), entries::parse::<Comment>(&e.json).ok_or(())) {
                 doc.comments.insert(id, c);
             }
         }
@@ -921,6 +927,52 @@ impl Replica {
     /// Content the room refers to that this replica lacks, by hash.
     pub fn wanted(&self) -> Vec<String> {
         self.blobs.wanted.iter().cloned().collect()
+    }
+
+    /// Deletes the table and object entries no text of the room refers to any more, which
+    /// otherwise stay for good. Returns how many. An entry is the only copy of what its
+    /// placeholder stood for, so an Undo or Redo that brings a placeholder back needs it: this
+    /// does nothing while this replica holds an Undo or Redo step, and the host must call it
+    /// only when nobody else could still undo what removed one (alone in the room, after a
+    /// save).
+    pub fn collect_orphans(&mut self) -> Result<usize, Error> {
+        if self.undo.can_undo() || self.undo.can_redo() {
+            return Ok(0);
+        }
+        let d = self.link.doc.clone();
+        let mut roots = vec![BODY.to_string()];
+        roots.extend(entries::all(&d.get_map(PARTS)).values().filter_map(read_part).map(|(_, _, root)| root));
+        let (mut tables, mut objects) = (BTreeSet::new(), BTreeSet::new());
+        for root in roots {
+            for seg in d.get_text(root.as_str()).to_delta() {
+                let TextDelta::Insert { attributes: Some(a), .. } = seg else { continue };
+                if let Some(LoroValue::String(id)) = a.get(K_TABLE) {
+                    tables.insert(id.to_string());
+                }
+                if let Some(LoroValue::String(id)) = a.get(K_OBJECT) {
+                    objects.insert(id.to_string());
+                }
+            }
+        }
+        let mut removed = 0;
+        for (name, held) in [(TABLES, tables), (OBJECTS, objects)] {
+            let map = d.get_map(name);
+            for key in entries::all(&map).into_keys().filter(|k| !held.contains(k)) {
+                self.known.delete(name, &map, &key)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            d.set_next_commit_origin(ASIDE_ORIGIN);
+            d.commit();
+        }
+        Ok(removed)
+    }
+
+    /// Keeps only the newest `steps` of this replica's changes undoable (a room keeps
+    /// [`MAX_UNDO_STEPS`]). For hosts with less memory, and for tests of the cap.
+    pub fn set_undo_limit(&mut self, steps: usize) {
+        self.undo.set_max_undo_steps(steps.min(MAX_UNDO_STEPS));
     }
 
     /// Whether the room has anything this replica could undo.

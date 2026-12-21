@@ -56,6 +56,7 @@ fn value_of<T: DeserializeOwned + Default, S: BuildHasher>(prefix: &str, attrs: 
         if let Some(field) = k.strip_prefix(prefix).and_then(|r| r.strip_prefix(':'))
             && let LoroValue::String(s) = v
             && let Ok(v) = serde_json::from_str::<Value>(s)
+            && crate::entries::sane(&v)
         {
             obj.insert(field.to_string(), v);
         }

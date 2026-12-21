@@ -340,3 +340,83 @@ fn two_sources_added_at_once_both_stay() {
     assert_eq!(tags(&b), ["Jones2021", "Smith2020"]);
     assert!(a.doc.same_content(&b.doc));
 }
+
+#[test]
+fn entries_no_text_refers_to_are_collected_only_when_nothing_can_be_undone() {
+    let mut doc = Document::from_text("before\nafter");
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(2, 2, 400.0))).unwrap();
+    let mut a = Peer::seed(doc);
+    a.edit(|d| {
+        d.remove_block(StoryRef::Body, &Path::top(1)).unwrap();
+    });
+    assert_eq!(a.r.collect_orphans().unwrap(), 0, "an Undo could bring the table back");
+
+    let link = Link::new();
+    link.receive(&a.r.link().snapshot().unwrap());
+    let (mut fresh, doc) = Replica::join(link).unwrap();
+    assert_eq!(text(&doc), ["before", "after"]);
+    assert_eq!(fresh.collect_orphans().unwrap(), 1);
+    assert_eq!(fresh.collect_orphans().unwrap(), 0);
+
+    let link = Link::new();
+    link.receive(&fresh.link().snapshot().unwrap());
+    let (later, doc) = Replica::join(link).unwrap();
+    assert_eq!(text(&doc), ["before", "after"]);
+    assert!(later.materialize().same_content(&doc));
+}
+
+#[test]
+fn undo_past_the_cap_stops_at_the_cap_and_redo_never_revives_a_dropped_redo() {
+    let mut a = Peer::seed(Document::from_text(""));
+    a.r.set_undo_limit(3);
+    for c in "abcdefgh".chars() {
+        let n = a.doc.plain_text(StoryRef::Body).chars().count();
+        a.edit(|d| {
+            d.insert_text(&at(0, n), &c.to_string(), &plain()).unwrap();
+        });
+    }
+    let all = a.doc.plain_text(StoryRef::Body);
+    assert_eq!(all, "abcdefgh");
+    let first = a.step - 7;
+    for back in 0..8 {
+        let step = a.step - back;
+        let _ = a.r.undo(&mut a.doc, step, &mut []);
+    }
+    assert_eq!(a.doc.plain_text(StoryRef::Body), "abcde", "only the newest three steps are undoable");
+    let now = a.step + 1;
+    a.r.redo(&mut a.doc, now, first..i64::MAX, &mut []).unwrap();
+    assert_eq!(a.doc.plain_text(StoryRef::Body), all, "Redo brings back what the cap let Undo take");
+
+    for back in 0..2 {
+        let step = a.step - back;
+        a.r.undo(&mut a.doc, step, &mut []).unwrap();
+    }
+    assert_eq!(a.doc.plain_text(StoryRef::Body), "abcdef");
+    a.r.forget_redo();
+    let step = a.step - 2;
+    a.r.undo(&mut a.doc, step, &mut []).unwrap();
+    assert_eq!(a.doc.plain_text(StoryRef::Body), "abcde");
+    a.r.redo(&mut a.doc, now, first..i64::MAX, &mut []).unwrap();
+    assert_eq!(a.doc.plain_text(StoryRef::Body), "abcdef", "only the Redo made after the fence comes back");
+    a.r.check(&a.doc).unwrap();
+}
+
+#[test]
+fn every_entry_two_people_change_at_once_leaves_a_notice() {
+    let mut a = Peer::seed(Document::from_text("body"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        Arc::make_mut(&mut d.styles).default_chr.size = Some(15.0);
+        d.settings.even_odd_headers = true;
+    });
+    b.edit(|d| {
+        Arc::make_mut(&mut d.styles).default_chr.size = Some(17.0);
+        d.settings.even_odd_headers = false;
+        d.settings.mirror_margins = true;
+    });
+    exchange(&mut a, &mut b);
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    let told = |p: &Peer| p.notices.contains(&Notice::Document);
+    assert!(told(&a) || told(&b), "a document setting or style changed at once is told");
+}
