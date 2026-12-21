@@ -322,3 +322,21 @@ fn a_room_that_already_holds_a_document_refuses_another_seed() {
     let mut r = Replica::new(link);
     assert!(matches!(r.seed(&Document::from_text("Other")), Err(wordcraft_collab::Error::NotEmpty)));
 }
+
+#[test]
+fn two_sources_added_at_once_both_stay() {
+    use wordcraft_doc::Source;
+    let mut a = Peer::seed(Document::from_text("cite me"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| d.sources.push(Source { tag: "Smith2020".into(), ..Default::default() }));
+    b.edit(|d| d.sources.push(Source { tag: "Jones2021".into(), ..Default::default() }));
+    exchange(&mut a, &mut b);
+    let tags = |p: &Peer| {
+        let mut t: Vec<String> = p.doc.sources.iter().map(|s| s.tag.clone()).collect();
+        t.sort();
+        t
+    };
+    assert_eq!(tags(&a), ["Jones2021", "Smith2020"]);
+    assert_eq!(tags(&b), ["Jones2021", "Smith2020"]);
+    assert!(a.doc.same_content(&b.doc));
+}

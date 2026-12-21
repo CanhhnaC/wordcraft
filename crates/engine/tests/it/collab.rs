@@ -508,3 +508,78 @@ fn a_file_through_a_room_saves_as_it_does_without_one() {
     assert!(kept_drift.iter().all(|n| n.ends_with(".odt")), "{kept_drift:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn text_boxes_added_at_once_by_two_people_both_stay() {
+    let mut a = seed("one two three");
+    let mut b = join(&a);
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "insert.textBox", json!({"text": "Ann's box"}));
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "insert.textBox", json!({"text": "Bob's box"}));
+    exchange(&mut a, &mut b);
+    exchange(&mut a, &mut b);
+    let boxes = |s: &Session| {
+        let mut t: Vec<String> = s.doc.parts.keys().map(|k| s.doc.plain_text(StoryRef::Part(*k))).collect();
+        t.sort();
+        t
+    };
+    assert_eq!(boxes(&a), ["Ann's box", "Bob's box"]);
+    assert_eq!(boxes(&b), boxes(&a));
+    assert!(a.collab_take_messages().is_empty());
+    assert!(b.collab_take_messages().is_empty());
+    clean(&mut a);
+    clean(&mut b);
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn png_of(rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap()
+}
+
+#[test]
+fn pictures_added_at_once_by_two_people_get_their_own_names() {
+    let mut a = seed("pictures");
+    let mut b = join(&a);
+    let (red, blue) = (png_of([200, 0, 0]), png_of([0, 0, 200]));
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "insert.picture", json!({"data": base64(&red), "width": 40}));
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "insert.picture", json!({"data": base64(&blue), "width": 40}));
+    for _ in 0..2 {
+        exchange(&mut a, &mut b);
+        for (hash, bytes) in a.collab_uploads() {
+            let _ = hash;
+            b.collab_add_blob(bytes.to_vec());
+        }
+        for (_, bytes) in b.collab_uploads() {
+            a.collab_add_blob(bytes.to_vec());
+        }
+    }
+    exchange(&mut a, &mut b);
+    assert_eq!(a.doc.media.len(), 2, "{:?}", a.doc.media.keys().collect::<Vec<_>>());
+    assert_eq!(b.doc.media.len(), 2);
+    assert!(a.doc.same_content(&b.doc));
+    let told = a.collab_take_messages();
+    assert!(told.iter().all(|m| m.contains("have not arrived")), "{told:?}");
+    assert!(told.len() <= 1, "{told:?}");
+    assert!(b.collab_wanted().is_empty() && a.collab_wanted().is_empty());
+    clean(&mut a);
+    clean(&mut b);
+}

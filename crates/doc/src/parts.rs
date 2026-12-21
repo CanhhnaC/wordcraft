@@ -23,6 +23,32 @@ pub fn free_id(largest: Option<u32>, used: impl Iterator<Item = u32>, min: u32) 
     Some(want)
 }
 
+/// How many lanes ids are shared out in while a document is co-edited.
+pub const ID_LANES: u32 = 4096;
+
+/// The lane new ids of one copy of a co-edited document come from: every id it hands out is
+/// `lane` modulo [`ID_LANES`]. `None` outside a room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct IdLane(pub Option<u32>);
+
+impl IdLane {
+    /// The lane for the replica with this id.
+    pub fn of_peer(peer: u64) -> IdLane {
+        IdLane(Some(((peer ^ (peer >> 32)) as u32 ^ (peer >> 12) as u32) % ID_LANES))
+    }
+}
+
+/// [`free_id`], moved up to the next id of `lane`, when it fits below `u32::MAX`.
+pub fn free_id_in(lane: IdLane, largest: Option<u32>, used: impl Iterator<Item = u32>, min: u32) -> Option<u32> {
+    let id = free_id(largest, used, min)?;
+    let Some(lane) = lane.0 else { return Some(id) };
+    let up = (lane + ID_LANES - id % ID_LANES) % ID_LANES;
+    Some(match id.checked_add(up) {
+        Some(moved) if largest.is_none_or(|l| moved > l) => moved,
+        _ => id,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum PartKind {

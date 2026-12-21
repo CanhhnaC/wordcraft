@@ -111,7 +111,7 @@ impl Known {
 }
 
 /// A JSON object split into entries: each field one entry, except arrays of objects that all have
-/// distinct `"id"`s, which give one entry per element (`field#id`, with its index as the order).
+/// distinct `"id"`s (or, as for citation sources, `"tag"`s), which give one entry per element (`field#id`, with its index as the order).
 pub(crate) fn split(v: &Value) -> BTreeMap<String, (String, Option<i64>)> {
     let mut out = BTreeMap::new();
     let Value::Object(obj) = v else {
@@ -136,7 +136,7 @@ fn keyed_items(v: &Value) -> Option<Vec<(String, &Value)>> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let id = match item.get("id")? {
+        let id = match item.get("id").or_else(|| item.get("tag"))? {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
             _ => return None,

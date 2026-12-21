@@ -142,6 +142,7 @@ impl Session {
         let mut replica = Replica::new(link);
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
         self.doc.kept = Default::default();
+        self.doc.id_lane = wordcraft_doc::IdLane::of_peer(replica.peer());
         self.reset_history();
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
         self.verify_room("seed");
@@ -154,7 +155,8 @@ impl Session {
         if self.room().is_some() {
             return Err("This document is already co-edited.".into());
         }
-        let (replica, doc) = Replica::join(link).map_err(|e| e.to_string())?;
+        let (replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
+        doc.id_lane = wordcraft_doc::IdLane::of_peer(replica.peer());
         self.set_document(doc);
         self.dirty = false;
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
