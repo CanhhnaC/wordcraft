@@ -1,0 +1,1088 @@
+//! A document's replica in a room: the Loro document, and the model as it was when the two last
+//! matched. A sync writes what the model changed since then, imports what arrived, and rebuilds
+//! what that touched.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use loro::cursor::{Cursor, Side};
+use loro::event::{Diff, DiffEvent};
+use loro::{
+    ContainerID, EventTriggerKind, ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig, StyleConfigMap, Subscription, UndoItemMeta,
+    UndoManager,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use wordcraft_doc::{Block, Blocks, Comment, Document, InlineObject, Paragraph, Part, PartKind, Path, Pos, StoryRef, Table, TextBody};
+
+use crate::Error;
+use crate::changes::Changes;
+use crate::entries::{self, Entry, Known, split, write_split};
+use crate::flat::Lookup;
+use crate::schema::{
+    BODY, COMMENTS, FILES, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY, SETTINGS, STYLES, SYSTEM_ORIGIN,
+    TABLES, part_root,
+};
+use crate::story::{Story, Writer};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The byte side of a replica: the document, what arrived and waits for the next sync, and how
+/// much of this replica's own history it has handed out. Clones share all three, so a host can
+/// pass bytes in and out without holding the model.
+#[derive(Clone)]
+pub struct Link {
+    doc: LoroDoc,
+    taken: Arc<AtomicI32>,
+    queue: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Link::new()
+    }
+}
+
+impl Link {
+    /// A new empty document. Loro gives it a random peer id, so no two sessions share one.
+    pub fn new() -> Link {
+        let doc = LoroDoc::new();
+        let mut styles = StyleConfigMap::new();
+        styles.insert(P_CHAR.into(), StyleConfig { expand: ExpandType::After });
+        doc.config_text_style(styles);
+        doc.config_default_text_style(Some(StyleConfig { expand: ExpandType::None }));
+        Link { doc, taken: Arc::new(AtomicI32::new(0)), queue: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    pub fn peer(&self) -> u64 {
+        self.doc.peer_id()
+    }
+
+    /// The encoded version vector; empty for a document with no history.
+    pub fn version(&self) -> Vec<u8> {
+        let vv = self.doc.oplog_vv();
+        if vv.is_empty() { Vec::new() } else { vv.encode() }
+    }
+
+    /// Queues an update or snapshot from another replica for the next sync.
+    pub fn receive(&self, bytes: &[u8]) {
+        lock(&self.queue).push(bytes.to_vec());
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !lock(&self.queue).is_empty()
+    }
+
+    fn own_end(&self) -> i32 {
+        self.doc.oplog_vv().get(&self.doc.peer_id()).copied().unwrap_or(0)
+    }
+
+    /// Whether [`Link::take_local`] would return something.
+    pub fn has_local(&self) -> bool {
+        self.own_end() > self.taken.load(Ordering::Relaxed)
+    }
+
+    /// This replica's changes not taken yet, as one update.
+    pub fn take_local(&self) -> Option<Vec<u8>> {
+        let peer = self.doc.peer_id();
+        let mut from = self.doc.oplog_vv();
+        let end = from.get(&peer).copied().unwrap_or(0);
+        let taken = self.taken.load(Ordering::Relaxed);
+        if end <= taken {
+            return None;
+        }
+        if taken == 0 {
+            from.remove(&peer);
+        } else {
+            from.insert(peer, taken);
+        }
+        let bytes = self.doc.export(ExportMode::updates(&from)).ok()?;
+        self.taken.store(end, Ordering::Relaxed);
+        Some(bytes)
+    }
+
+    /// The whole document as a snapshot.
+    pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        self.doc.export(ExportMode::Snapshot).map_err(Error::loro)
+    }
+
+    pub fn doc(&self) -> &LoroDoc {
+        &self.doc
+    }
+
+    fn import_queued(&self) -> Result<(), Error> {
+        let queued = std::mem::take(&mut *lock(&self.queue));
+        for bytes in queued {
+            match catch_unwind(AssertUnwindSafe(|| self.doc.import(&bytes))) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(Error::loro(e)),
+                Err(_) => return Err(Error::Panic),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What changed since the last sync, as Loro reported it.
+#[derive(Default)]
+struct Inbox {
+    texts: BTreeMap<String, Changes>,
+    maps: BTreeMap<String, BTreeSet<String>>,
+    meta: bool,
+}
+
+impl Inbox {
+    fn take(&mut self, e: &DiffEvent<'_>) {
+        for c in &e.events {
+            let ContainerID::Root { name, .. } = c.target else { continue };
+            match &c.diff {
+                Diff::Text(d) => self.texts.entry(name.to_string()).or_default().add(d),
+                Diff::Map(_) if name.as_str() == META => self.meta = true,
+                Diff::Map(m) => self.maps.entry(name.to_string()).or_default().extend(m.updated.keys().map(|k| k.to_string())),
+                _ => {}
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.maps.is_empty() && !self.meta
+    }
+}
+
+/// Something a person should be told after a sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// Two people changed the same table at once and only one change was kept (tables are
+    /// replaced whole for now).
+    Table,
+    /// The same for a picture, chart or other inline object.
+    Object,
+    /// The same for a header, footer, note or text box: two were made with one number.
+    Part,
+    /// The same for styles, numbering, settings, comments or other document-wide parts.
+    Document,
+    /// The same for a picture or embedded file's content.
+    Media,
+}
+
+impl Notice {
+    pub fn message(self) -> &'static str {
+        match self {
+            Notice::Table => "Someone else changed this table at the same time; only one of the changes to it was kept.",
+            Notice::Object => "Someone else changed the same picture or object at the same time; only one change was kept.",
+            Notice::Part => "Someone else added a header, footer, note or text box at the same time; only one was kept.",
+            Notice::Document => "Someone else changed the same document setting, style or comment at the same time; only one change was kept.",
+            Notice::Media => "Someone else replaced the same picture or file at the same time; only one was kept.",
+        }
+    }
+}
+
+/// What a sync did to the model.
+#[derive(Debug, Default)]
+pub struct Synced {
+    /// The model changed from elsewhere.
+    pub changed: bool,
+    /// Wrote this replica's own changes.
+    pub wrote: bool,
+    pub notices: Vec<Notice>,
+}
+
+/// A position held across a sync: where in a story's text it was, and inside a table the rest of
+/// its path.
+#[derive(Clone, Debug)]
+pub struct Anchor {
+    story: StoryRef,
+    cursor: Option<Cursor>,
+    inner: Vec<u32>,
+    off: usize,
+    was: Pos,
+}
+
+#[derive(Default)]
+struct Blobs {
+    by_hash: HashMap<String, Arc<Vec<u8>>>,
+    by_ptr: HashMap<usize, String>,
+    uploads: Vec<String>,
+    wanted: BTreeSet<String>,
+}
+
+impl Blobs {
+    fn hash_of(&mut self, bytes: &Arc<Vec<u8>>) -> String {
+        let ptr = Arc::as_ptr(bytes) as usize;
+        if let Some(h) = self.by_ptr.get(&ptr)
+            && self.by_hash.get(h).is_some_and(|b| Arc::ptr_eq(b, bytes))
+        {
+            return h.clone();
+        }
+        let h = hex(&Sha256::digest(bytes.as_slice()));
+        if !self.by_hash.contains_key(&h) {
+            self.by_hash.insert(h.clone(), bytes.clone());
+            self.uploads.push(h.clone());
+        }
+        self.by_ptr.insert(ptr, h.clone());
+        h
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+struct Maps<'a>(&'a LoroDoc);
+
+impl Lookup for Maps<'_> {
+    fn table(&self, id: &str) -> Option<Table> {
+        let e = entries::read(&self.0.get_map(TABLES).get(id)?)?;
+        serde_json::from_str(&e.json).ok()
+    }
+
+    fn object(&self, id: &str) -> Option<InlineObject> {
+        let e = entries::read(&self.0.get_map(OBJECTS).get(id)?)?;
+        serde_json::from_str(&e.json).ok()
+    }
+}
+
+/// The fields of [`Document`] kept whole in the `rest` map, by their JSON names.
+const REST_FIELDS: [&str; 8] = ["lastSection", "revisions", "core", "sources", "customProps", "footnoteSeparators", "endnoteSeparators", "glossary"];
+
+fn rest_value(doc: &Document) -> Value {
+    let v = |x: Result<Value, serde_json::Error>| x.unwrap_or(Value::Null);
+    let mut m = serde_json::Map::new();
+    m.insert("lastSection".into(), v(serde_json::to_value(&doc.last_section)));
+    m.insert("revisions".into(), v(serde_json::to_value(&doc.revisions)));
+    m.insert("core".into(), v(serde_json::to_value(&doc.core)));
+    m.insert("sources".into(), v(serde_json::to_value(&doc.sources)));
+    m.insert("customProps".into(), v(serde_json::to_value(&doc.custom_props)));
+    m.insert("footnoteSeparators".into(), v(serde_json::to_value(&doc.footnote_separators)));
+    m.insert("endnoteSeparators".into(), v(serde_json::to_value(&doc.endnote_separators)));
+    m.insert("glossary".into(), v(serde_json::to_value(&doc.glossary)));
+    Value::Object(m)
+}
+
+fn rest_differs(a: &Document, b: &Document) -> bool {
+    a.last_section != b.last_section
+        || a.revisions != b.revisions
+        || a.core != b.core
+        || a.sources != b.sources
+        || a.custom_props != b.custom_props
+        || a.footnote_separators != b.footnote_separators
+        || a.endnote_separators != b.endnote_separators
+        || a.glossary != b.glossary
+}
+
+fn set_rest_field(doc: &mut Document, name: &str, value: Option<Value>) {
+    let mut wrap = serde_json::Map::new();
+    if let Some(v) = value {
+        wrap.insert(name.to_string(), v);
+    }
+    let d: Document = serde_json::from_value(Value::Object(wrap)).unwrap_or_default();
+    match name {
+        "lastSection" => doc.last_section = d.last_section,
+        "revisions" => doc.revisions = d.revisions,
+        "core" => doc.core = d.core,
+        "sources" => doc.sources = d.sources,
+        "customProps" => doc.custom_props = d.custom_props,
+        "footnoteSeparators" => doc.footnote_separators = d.footnote_separators,
+        "endnoteSeparators" => doc.endnote_separators = d.endnote_separators,
+        "glossary" => doc.glossary = d.glossary,
+        _ => {}
+    }
+}
+
+fn split_of<T: serde::Serialize>(v: &T) -> BTreeMap<String, (String, Option<i64>)> {
+    serde_json::to_value(v).map(|v| split(&v)).unwrap_or_default()
+}
+
+fn parse_of<T: serde::de::DeserializeOwned + Default>(map: &LoroMap) -> T {
+    serde_json::from_value(entries::join(&entries::all(map))).unwrap_or_default()
+}
+
+fn part_json(part: &Part, root: &str) -> String {
+    serde_json::json!({"kind": part.kind, "body": part.body, "root": root}).to_string()
+}
+
+fn read_part(e: &Entry) -> Option<(PartKind, TextBody, String)> {
+    let v: Value = serde_json::from_str(&e.json).ok()?;
+    let kind = serde_json::from_value(v.get("kind")?.clone()).ok()?;
+    let body = v.get("body").and_then(|b| serde_json::from_value(b.clone()).ok()).unwrap_or_default();
+    let root = v.get("root")?.as_str()?.to_string();
+    if !root.starts_with("part:") {
+        return None;
+    }
+    Some((kind, body, root))
+}
+
+fn same_blocks(a: &[Arc<Block>], b: &[Arc<Block>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
+}
+
+fn empty_story() -> Blocks {
+    vec![Arc::new(Block::Para(Paragraph::new()))]
+}
+
+/// A document's replica in a room.
+pub struct Replica {
+    link: Link,
+    synced: Document,
+    stories: BTreeMap<StoryRef, Story>,
+    known: Known,
+    inbox: Arc<Mutex<Inbox>>,
+    capture: Arc<AtomicBool>,
+    step: Arc<AtomicI64>,
+    popped: Arc<Mutex<Vec<i64>>>,
+    undo: UndoManager,
+    blobs: Blobs,
+    next_id: u64,
+    _sub: Subscription,
+}
+
+impl Replica {
+    /// A replica of `link`'s document, read as it stands (empty for a new room). What `link`
+    /// has queued is read at the first sync.
+    pub fn new(link: Link) -> Replica {
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let capture = Arc::new(AtomicBool::new(false));
+        let sub = {
+            let inbox = inbox.clone();
+            let capture = capture.clone();
+            link.doc.subscribe_root(Arc::new(move |e: DiffEvent<'_>| {
+                let take = match e.triggered_by {
+                    EventTriggerKind::Import | EventTriggerKind::Checkout => true,
+                    EventTriggerKind::Local => capture.load(Ordering::Relaxed),
+                };
+                if take {
+                    lock(&inbox).take(&e);
+                }
+            }))
+        };
+        let step = Arc::new(AtomicI64::new(0));
+        let popped = Arc::new(Mutex::new(Vec::new()));
+        let mut undo = UndoManager::new(&link.doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(20_000);
+        undo.add_exclude_origin_prefix("sys:");
+        {
+            let step = step.clone();
+            undo.set_on_push(Some(Box::new(move |_, _, _| UndoItemMeta {
+                value: LoroValue::I64(step.load(Ordering::Relaxed)),
+                cursors: Vec::new(),
+            })));
+        }
+        {
+            let popped = popped.clone();
+            undo.set_on_pop(Some(Box::new(move |_, _, meta| {
+                if let LoroValue::I64(v) = meta.value {
+                    lock(&popped).push(v);
+                }
+            })));
+        }
+        let mut r = Replica {
+            link,
+            synced: Document::default(),
+            stories: BTreeMap::new(),
+            known: Known::default(),
+            inbox,
+            capture,
+            step,
+            popped,
+            undo,
+            blobs: Blobs::default(),
+            next_id: 0,
+            _sub: sub,
+        };
+        r.synced = r.read_everything();
+        r
+    }
+
+    /// A replica that joins a room with what `link` holds or has queued: the model is read from
+    /// the room.
+    pub fn join(link: Link) -> Result<(Replica, Document), Error> {
+        let mut r = Replica::new(link);
+        let mut doc = r.synced.clone();
+        r.apply(&mut doc, &mut [])?;
+        Ok((r, doc))
+    }
+
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    pub fn peer(&self) -> u64 {
+        self.link.peer()
+    }
+
+    /// Whether the room holds a document yet.
+    pub fn is_empty(&self) -> bool {
+        self.link.doc.oplog_vv().is_empty()
+    }
+
+    /// Writes `doc` into an empty room. Not an undo step for anyone.
+    pub fn seed(&mut self, doc: &Document) -> Result<(), Error> {
+        if !self.is_empty() || self.link.has_pending() {
+            return Err(Error::NotEmpty);
+        }
+        self.link.doc.get_map(META).insert(SCHEMA_KEY, SCHEMA).map_err(Error::loro)?;
+        self.write(doc, SYSTEM_ORIGIN)?;
+        Ok(())
+    }
+
+    /// The model as of the last sync.
+    pub fn synced(&self) -> &Document {
+        &self.synced
+    }
+
+    /// Writes what `doc` changed since the last sync, as one commit tagged with undo step `step`.
+    pub fn flush(&mut self, doc: &Document, step: i64) -> Result<bool, Error> {
+        self.step.store(step, Ordering::Relaxed);
+        self.write(doc, LOCAL_ORIGIN)
+    }
+
+    fn write(&mut self, doc: &Document, origin: &str) -> Result<bool, Error> {
+        let old = std::mem::take(&mut self.synced);
+        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, doc)));
+        let wrote = match result {
+            Ok(Ok(w)) => w,
+            Ok(Err(e)) => {
+                self.synced = old;
+                return Err(e);
+            }
+            Err(_) => {
+                self.synced = old;
+                return Err(Error::Panic);
+            }
+        };
+        if wrote {
+            self.link.doc.set_next_commit_origin(origin);
+        }
+        self.link.doc.commit();
+        self.synced = doc.clone();
+        Ok(wrote)
+    }
+
+    fn write_changes(&mut self, old: &Document, new: &Document) -> Result<bool, Error> {
+        let d = &self.link.doc;
+        let tables = d.get_map(TABLES);
+        let objects = d.get_map(OBJECTS);
+        let peer = d.peer_id();
+        let mut wrote = false;
+
+        let body = self.stories.entry(StoryRef::Body).or_insert_with(|| Story::new(BODY.to_string()));
+        let mut w = Writer { tables: &tables, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id };
+        wrote |= body.write(&d.get_text(BODY), &old.body, &new.body, &mut w)?;
+
+        let parts = d.get_map(PARTS);
+        for (id, part) in &new.parts {
+            let key = StoryRef::Part(*id);
+            let was = old.parts.get(id);
+            if was.is_some_and(|p| p.kind == part.kind && p.body == part.body && same_blocks(&p.blocks, &part.blocks)) {
+                continue;
+            }
+            let story = self.stories.entry(key).or_insert_with(|| Story::new(part_root(*id, peer)));
+            let fresh = was.is_none();
+            let root = story.root.clone();
+            if fresh || was.is_some_and(|p| p.kind != part.kind || p.body != part.body) {
+                self.known.put(PARTS, &parts, &id.to_string(), &part_json(part, &root), None)?;
+                wrote = true;
+            }
+            let none: Blocks = Vec::new();
+            let old_blocks = was.map(|p| &p.blocks).unwrap_or(&none);
+            let mut w = Writer { tables: &tables, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id };
+            wrote |= story.write(&d.get_text(root.as_str()), old_blocks, &part.blocks, &mut w)?;
+        }
+        for id in old.parts.keys() {
+            if !new.parts.contains_key(id) {
+                self.known.delete(PARTS, &parts, &id.to_string())?;
+                self.stories.remove(&StoryRef::Part(*id));
+                wrote = true;
+            }
+        }
+
+        if !Arc::ptr_eq(&old.styles, &new.styles) && old.styles != new.styles {
+            wrote |= write_split(&mut self.known, STYLES, &d.get_map(STYLES), &split_of(&*new.styles))?;
+        }
+        if !Arc::ptr_eq(&old.numbering, &new.numbering) && old.numbering != new.numbering {
+            wrote |= write_split(&mut self.known, NUMBERING, &d.get_map(NUMBERING), &split_of(&*new.numbering))?;
+        }
+        if old.settings != new.settings {
+            wrote |= write_split(&mut self.known, SETTINGS, &d.get_map(SETTINGS), &split_of(&new.settings))?;
+        }
+        if rest_differs(old, new) {
+            wrote |= write_split(&mut self.known, REST, &d.get_map(REST), &split(&rest_value(new)))?;
+        }
+        if old.comments != new.comments {
+            let map = d.get_map(COMMENTS);
+            for (id, c) in &new.comments {
+                if old.comments.get(id) != Some(c)
+                    && let Ok(json) = serde_json::to_string(c)
+                {
+                    self.known.put(COMMENTS, &map, &id.to_string(), &json, None)?;
+                    wrote = true;
+                }
+            }
+            for id in old.comments.keys() {
+                if !new.comments.contains_key(id) {
+                    self.known.delete(COMMENTS, &map, &id.to_string())?;
+                    wrote = true;
+                }
+            }
+        }
+        for (name, old_files, new_files) in [(MEDIA, &old.media, &new.media), (FILES, &old.passthrough, &new.passthrough)] {
+            if old_files == new_files {
+                continue;
+            }
+            let map = d.get_map(name);
+            for (key, bytes) in new_files {
+                if old_files.get(key).is_some_and(|b| Arc::ptr_eq(b, bytes) || b == bytes) {
+                    continue;
+                }
+                let h = self.blobs.hash_of(bytes);
+                self.known.put(name, &map, key, &Value::String(h).to_string(), None)?;
+                wrote = true;
+            }
+            for key in old_files.keys() {
+                if !new_files.contains_key(key) {
+                    self.known.delete(name, &map, key)?;
+                    wrote = true;
+                }
+            }
+        }
+        Ok(wrote)
+    }
+
+    /// Imports what arrived and rebuilds what it touched in `doc` (the model as of the last
+    /// sync), moving `positions` with the text around them.
+    pub fn apply(&mut self, doc: &mut Document, positions: &mut [Pos]) -> Result<Synced, Error> {
+        let anchors: Vec<Anchor> = if self.link.has_pending() { positions.iter().map(|p| self.anchor(p)).collect() } else { Vec::new() };
+        self.link.import_queued()?;
+        let inbox = std::mem::take(&mut *lock(&self.inbox));
+        if inbox.is_empty() {
+            return Ok(Synced::default());
+        }
+        let mut out = Synced::default();
+        let before = doc.clone();
+        match catch_unwind(AssertUnwindSafe(|| self.read_inbox(doc, inbox, &mut out.notices))) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                *doc = before;
+                return Err(e);
+            }
+            Err(_) => {
+                *doc = before;
+                return Err(Error::Panic);
+            }
+        }
+        out.changed = !doc.same_content(&before);
+        self.synced = doc.clone();
+        for (p, a) in positions.iter_mut().zip(&anchors) {
+            *p = self.resolve(a, doc);
+        }
+        Ok(out)
+    }
+
+    /// Flushes `doc`'s changes, then imports and applies what arrived.
+    pub fn sync(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos]) -> Result<Synced, Error> {
+        let wrote = self.flush(doc, step)?;
+        let mut s = self.apply(doc, positions)?;
+        s.wrote = wrote;
+        Ok(s)
+    }
+
+    fn read_inbox(&mut self, doc: &mut Document, mut inbox: Inbox, notices: &mut Vec<Notice>) -> Result<(), Error> {
+        let d = self.link.doc.clone();
+        if inbox.meta
+            && let Some(v) = d.get_map(META).get(SCHEMA_KEY)
+            && let Some(LoroValue::I64(s)) = v.as_value()
+            && *s > SCHEMA
+        {
+            return Err(Error::Schema(*s));
+        }
+        let reloaded = match inbox.maps.remove(PARTS) {
+            Some(keys) => self.read_parts(&d, doc, keys, notices),
+            None => BTreeSet::new(),
+        };
+        self.read_texts(&d, doc, &inbox.texts, &reloaded)?;
+        for (name, notice) in [(TABLES, Notice::Table), (OBJECTS, Notice::Object)] {
+            if let Some(keys) = inbox.maps.remove(name) {
+                self.read_held(&d, doc, name, keys, notice, notices)?;
+            }
+        }
+        for (name, keys) in inbox.maps {
+            self.read_map(&d, doc, &name, keys, notices);
+        }
+        Ok(())
+    }
+
+    fn read_parts(&mut self, d: &LoroDoc, doc: &mut Document, keys: BTreeSet<String>, notices: &mut Vec<Notice>) -> BTreeSet<StoryRef> {
+        let look = Maps(d);
+        let mut reloaded = BTreeSet::new();
+        let parts = d.get_map(PARTS);
+        for key in keys {
+            let Ok(id) = key.parse::<u32>() else { continue };
+            let entry = parts.get(&key).as_ref().and_then(entries::read);
+            if self.known.arrived(PARTS, &key, entry.as_ref()) {
+                notices.push(Notice::Part);
+            }
+            let story_key = StoryRef::Part(id);
+            let Some((kind, body, root)) = entry.as_ref().and_then(read_part) else {
+                doc.parts.remove(&id);
+                self.stories.remove(&story_key);
+                continue;
+            };
+            let story = self.stories.entry(story_key).or_insert_with(|| Story::new(root.clone()));
+            let blocks = if story.root != root || !doc.parts.contains_key(&id) {
+                *story = Story::new(root.clone());
+                reloaded.insert(story_key);
+                story.read_all(&d.get_text(root.as_str()), &look)
+            } else {
+                doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_else(empty_story)
+            };
+            doc.parts.insert(id, Part { kind, blocks, body });
+        }
+        reloaded
+    }
+
+    fn read_texts(&mut self, d: &LoroDoc, doc: &mut Document, texts: &BTreeMap<String, Changes>, reloaded: &BTreeSet<StoryRef>) -> Result<(), Error> {
+        let look = Maps(d);
+        let roots: HashMap<String, StoryRef> = self.stories.iter().map(|(k, s)| (s.root.clone(), *k)).collect();
+        for (root, changes) in texts {
+            let story_key = match roots.get(root) {
+                Some(k) => *k,
+                None if root == BODY => StoryRef::Body,
+                None => continue,
+            };
+            if reloaded.contains(&story_key) {
+                continue;
+            }
+            let story = self.stories.entry(story_key).or_insert_with(|| Story::new(root.clone()));
+            let text = d.get_text(root.as_str());
+            let blocks = match story_key {
+                StoryRef::Body => &mut doc.body,
+                StoryRef::Part(id) => match doc.parts.get_mut(&id) {
+                    Some(p) => &mut p.blocks,
+                    None => continue,
+                },
+            };
+            story.read_changes(&text, blocks, changes, &look)?;
+        }
+        Ok(())
+    }
+
+    /// Entries of tables or inline objects changed: rebuilds the blocks that hold them.
+    fn read_held(
+        &mut self,
+        d: &LoroDoc,
+        doc: &mut Document,
+        name: &'static str,
+        keys: BTreeSet<String>,
+        notice: Notice,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(), Error> {
+        let look = Maps(d);
+        let map = d.get_map(name);
+        for key in &keys {
+            let entry = map.get(key).as_ref().and_then(entries::read);
+            if self.known.arrived(name, key, entry.as_ref()) {
+                notices.push(notice);
+            }
+        }
+        let keys: Vec<String> = keys.into_iter().collect();
+        for (story_key, story) in self.stories.iter_mut() {
+            let text = d.get_text(story.root.as_str());
+            let blocks = match story_key {
+                StoryRef::Body => &mut doc.body,
+                StoryRef::Part(id) => match doc.parts.get_mut(id) {
+                    Some(p) => &mut p.blocks,
+                    None => continue,
+                },
+            };
+            story.read_ids(&text, blocks, &keys, &look)?;
+        }
+        Ok(())
+    }
+
+    fn read_map(&mut self, d: &LoroDoc, doc: &mut Document, name: &str, keys: BTreeSet<String>, notices: &mut Vec<Notice>) {
+        let name: &'static str = match name {
+            STYLES => STYLES,
+            NUMBERING => NUMBERING,
+            SETTINGS => SETTINGS,
+            COMMENTS => COMMENTS,
+            REST => REST,
+            MEDIA => MEDIA,
+            FILES => FILES,
+            _ => return,
+        };
+        let map = d.get_map(name);
+        let mut clash = false;
+        for key in &keys {
+            let entry = map.get(key).as_ref().and_then(entries::read);
+            clash |= self.known.arrived(name, key, entry.as_ref());
+        }
+        if clash {
+            notices.push(if matches!(name, MEDIA | FILES) { Notice::Media } else { Notice::Document });
+        }
+        match name {
+            STYLES => doc.styles = Arc::new(parse_of(&map)),
+            NUMBERING => doc.numbering = Arc::new(parse_of(&map)),
+            SETTINGS => doc.settings = parse_of(&map),
+            REST => self.read_rest(doc),
+            COMMENTS => {
+                for key in &keys {
+                    let Ok(id) = key.parse::<u32>() else { continue };
+                    match map.get(key).as_ref().and_then(entries::read).and_then(|e| serde_json::from_str::<Comment>(&e.json).ok()) {
+                        Some(c) => doc.comments.insert(id, c),
+                        None => doc.comments.remove(&id),
+                    };
+                }
+            }
+            _ => {
+                let files = if name == MEDIA { &mut doc.media } else { &mut doc.passthrough };
+                for key in &keys {
+                    let hash = map.get(key).as_ref().and_then(entries::read).and_then(|e| serde_json::from_str::<String>(&e.json).ok());
+                    let Some(h) = hash else {
+                        files.remove(key);
+                        continue;
+                    };
+                    match self.blobs.by_hash.get(&h) {
+                        Some(b) => files.insert(key.clone(), b.clone()),
+                        None => {
+                            self.blobs.wanted.insert(h);
+                            files.remove(key)
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    fn read_rest(&self, doc: &mut Document) {
+        let rest = entries::join(&entries::all(&self.link.doc.get_map(REST)));
+        for name in REST_FIELDS {
+            set_rest_field(doc, name, rest.get(name).cloned());
+        }
+    }
+
+    fn read_files(&mut self, name: &str) -> BTreeMap<String, Arc<Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        for (key, e) in entries::all(&self.link.doc.get_map(name)) {
+            let Ok(h) = serde_json::from_str::<String>(&e.json) else { continue };
+            match self.blobs.by_hash.get(&h) {
+                Some(b) => {
+                    out.insert(key, b.clone());
+                }
+                None => {
+                    self.blobs.wanted.insert(h);
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads the whole model from the room, setting up every story.
+    fn read_everything(&mut self) -> Document {
+        let d = self.link.doc.clone();
+        let look = Maps(&d);
+        let mut doc = Document::default();
+        let mut body = Story::new(BODY.to_string());
+        doc.body = body.read_all(&d.get_text(BODY), &look);
+        self.stories.clear();
+        self.stories.insert(StoryRef::Body, body);
+        for (key, e) in entries::all(&d.get_map(PARTS)) {
+            let Ok(id) = key.parse::<u32>() else { continue };
+            let Some((kind, body, root)) = read_part(&e) else { continue };
+            let mut story = Story::new(root.clone());
+            let blocks = story.read_all(&d.get_text(root.as_str()), &look);
+            doc.parts.insert(id, Part { kind, blocks, body });
+            self.stories.insert(StoryRef::Part(id), story);
+        }
+        doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
+        doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
+        doc.settings = parse_of(&d.get_map(SETTINGS));
+        for (key, e) in entries::all(&d.get_map(COMMENTS)) {
+            if let (Ok(id), Ok(c)) = (key.parse::<u32>(), serde_json::from_str::<Comment>(&e.json)) {
+                doc.comments.insert(id, c);
+            }
+        }
+        self.read_rest(&mut doc);
+        doc.media = self.read_files(MEDIA);
+        doc.passthrough = self.read_files(FILES);
+        for name in [PARTS, TABLES, OBJECTS, STYLES, NUMBERING, SETTINGS, COMMENTS, REST, MEDIA, FILES] {
+            for (key, e) in entries::all(&d.get_map(name)) {
+                self.known.seen(name, &key, &e.json);
+            }
+        }
+        doc
+    }
+
+    /// The model read afresh from the room, for checking that it matches the synced one.
+    pub fn materialize(&self) -> Document {
+        let d = self.link.doc.clone();
+        let look = Maps(&d);
+        let story = |root: &str| crate::flat::parse(&d.get_text(root).to_delta(), &look, true).blocks;
+        let mut doc = Document::default();
+        doc.body = story(BODY);
+        for (key, e) in entries::all(&d.get_map(PARTS)) {
+            let Ok(id) = key.parse::<u32>() else { continue };
+            let Some((kind, body, root)) = read_part(&e) else { continue };
+            doc.parts.insert(id, Part { kind, blocks: story(&root), body });
+        }
+        doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
+        doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
+        doc.settings = parse_of(&d.get_map(SETTINGS));
+        for (key, e) in entries::all(&d.get_map(COMMENTS)) {
+            if let (Ok(id), Ok(c)) = (key.parse::<u32>(), serde_json::from_str::<Comment>(&e.json)) {
+                doc.comments.insert(id, c);
+            }
+        }
+        self.read_rest(&mut doc);
+        for (name, files) in [(MEDIA, &mut doc.media), (FILES, &mut doc.passthrough)] {
+            for (key, e) in entries::all(&d.get_map(name)) {
+                if let Ok(h) = serde_json::from_str::<String>(&e.json)
+                    && let Some(b) = self.blobs.by_hash.get(&h)
+                {
+                    files.insert(key, b.clone());
+                }
+            }
+        }
+        doc
+    }
+
+    /// The main check: the synced model equals the model read afresh from the room, and each
+    /// story's spans add up to its text. Returns what differs.
+    pub fn check(&self, doc: &Document) -> Result<(), String> {
+        for story in self.stories.values() {
+            let len = self.link.doc.get_text(story.root.as_str()).len_unicode();
+            if story.len() != len {
+                return Err(format!("story {} spans {} scalars, its text {len}", story.root, story.len()));
+            }
+        }
+        let fresh = self.materialize();
+        if fresh.same_content(doc) {
+            return Ok(());
+        }
+        Err(describe_difference(&fresh, doc))
+    }
+
+    /// Hands the content of a picture or file the room refers to.
+    pub fn add_blob(&mut self, bytes: Vec<u8>) -> String {
+        let bytes = Arc::new(bytes);
+        let h = self.blobs.hash_of(&bytes);
+        self.blobs.uploads.retain(|u| *u != h);
+        if self.blobs.wanted.remove(&h) {
+            let mut inbox = lock(&self.inbox);
+            for name in [MEDIA, FILES] {
+                let keys: Vec<String> = entries::all(&self.link.doc.get_map(name))
+                    .into_iter()
+                    .filter(|(_, e)| serde_json::from_str::<String>(&e.json).is_ok_and(|x| x == h))
+                    .map(|(k, _)| k)
+                    .collect();
+                if !keys.is_empty() {
+                    inbox.maps.entry(name.to_string()).or_default().extend(keys);
+                }
+            }
+        }
+        h
+    }
+
+    /// Content this replica holds that others may not have yet, to upload by hash.
+    pub fn take_uploads(&mut self) -> Vec<(String, Arc<Vec<u8>>)> {
+        let hashes = std::mem::take(&mut self.blobs.uploads);
+        hashes.into_iter().filter_map(|h| self.blobs.by_hash.get(&h).map(|b| (h, b.clone()))).collect()
+    }
+
+    /// Content the room refers to that this replica lacks, by hash.
+    pub fn wanted(&self) -> Vec<String> {
+        self.blobs.wanted.iter().cloned().collect()
+    }
+
+    /// Whether the room has anything this replica could undo.
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    /// Undoes this replica's changes made as undo step `step` or later, then rebuilds `doc`.
+    /// Returns the earliest step whose changes were undone: an earlier one than `step` when the
+    /// later ones had nothing left to undo (others had changed or removed all of it).
+    pub fn undo(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos]) -> Result<Option<i64>, Error> {
+        self.flush(doc, step)?;
+        self.travel(doc, step, positions, true)
+    }
+
+    /// Redoes the changes undo step `step` made, then rebuilds `doc`. Returns the latest step
+    /// redone.
+    pub fn redo(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos]) -> Result<Option<i64>, Error> {
+        self.flush(doc, step)?;
+        self.travel(doc, step, positions, false)
+    }
+
+    fn travel(&mut self, doc: &mut Document, step: i64, positions: &mut [Pos], back: bool) -> Result<Option<i64>, Error> {
+        let anchors: Vec<Anchor> = positions.iter().map(|p| self.anchor(p)).collect();
+        lock(&self.popped).clear();
+        self.step.store(step, Ordering::Relaxed);
+        self.capture.store(true, Ordering::Relaxed);
+        let result = (|| -> Result<(), Error> {
+            loop {
+                let top = if back { self.undo.top_undo_value() } else { self.undo.top_redo_value() };
+                let Some(LoroValue::I64(v)) = top else { return Ok(()) };
+                if (back && v < step) || (!back && v != step) {
+                    return Ok(());
+                }
+                let did = if back { self.undo.undo() } else { self.undo.redo() }.map_err(Error::loro)?;
+                let left = if back { self.undo.can_undo() } else { self.undo.can_redo() };
+                if !did && !left {
+                    return Ok(());
+                }
+            }
+        })();
+        self.capture.store(false, Ordering::Relaxed);
+        result?;
+        let popped = std::mem::take(&mut *lock(&self.popped));
+        let inbox = std::mem::take(&mut *lock(&self.inbox));
+        if !inbox.is_empty() {
+            let before = doc.clone();
+            let mut notices = Vec::new();
+            match catch_unwind(AssertUnwindSafe(|| self.read_inbox(doc, inbox, &mut notices))) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    *doc = before;
+                    return Err(e);
+                }
+                Err(_) => {
+                    *doc = before;
+                    return Err(Error::Panic);
+                }
+            }
+            self.synced = doc.clone();
+            for (p, a) in positions.iter_mut().zip(&anchors) {
+                *p = self.resolve(a, doc);
+            }
+        }
+        Ok(if back { popped.iter().copied().min() } else { popped.iter().copied().max() })
+    }
+
+    /// Holds `p` (a position in the synced model) so [`Replica::resolve`] finds it after changes.
+    pub fn anchor(&self, p: &Pos) -> Anchor {
+        let mut a = Anchor { story: p.story, cursor: None, inner: Vec::new(), off: p.off, was: p.clone() };
+        let Some(story) = self.stories.get(&p.story) else { return a };
+        let Some(&top) = p.path.0.first() else { return a };
+        let top = top as usize;
+        let blocks = match p.story {
+            StoryRef::Body => &self.synced.body,
+            StoryRef::Part(id) => match self.synced.parts.get(&id) {
+                Some(part) => &part.blocks,
+                None => return a,
+            },
+        };
+        let Some(block) = blocks.get(top) else { return a };
+        let start = story.block_start(top);
+        let text = self.link.doc.get_text(story.root.as_str());
+        let at = match (&**block, p.path.0.len()) {
+            (Block::Para(para), 1) => {
+                let off = para.clamp(p.off);
+                start + para.text[..off].chars().count()
+            }
+            _ => {
+                a.inner = p.path.0[1..].to_vec();
+                start
+            }
+        };
+        a.cursor = text.get_cursor(at, Side::Left);
+        a
+    }
+
+    /// Where an anchored position is now in `doc` (the synced model).
+    pub fn resolve(&self, a: &Anchor, doc: &Document) -> Pos {
+        let fallback = || doc.clamp(&a.was);
+        let Some(cursor) = &a.cursor else { return fallback() };
+        let Some(story) = self.stories.get(&a.story) else { return fallback() };
+        let Ok(q) = self.link.doc.get_cursor_pos(cursor) else { return fallback() };
+        let (b, start) = story.block_at(q.current.pos);
+        let blocks = match a.story {
+            StoryRef::Body => &doc.body,
+            StoryRef::Part(id) => match doc.parts.get(&id) {
+                Some(part) => &part.blocks,
+                None => return fallback(),
+            },
+        };
+        let pos = match blocks.get(b).map(|x| &**x) {
+            Some(Block::Para(para)) => {
+                let k = q.current.pos.saturating_sub(start);
+                let off = para.text.char_indices().nth(k).map(|(i, _)| i).unwrap_or(para.text.len());
+                Pos { story: a.story, path: Path::top(b), off }
+            }
+            Some(Block::Table(_)) if !a.inner.is_empty() => {
+                let mut path = vec![b as u32];
+                path.extend_from_slice(&a.inner);
+                Pos { story: a.story, path: Path(path), off: a.off }
+            }
+            _ => Pos { story: a.story, path: Path::top(b), off: 0 },
+        };
+        doc.clamp(&pos)
+    }
+
+    /// The stable form of a position, for presence: the cursor's bytes and the rest of the path.
+    pub(crate) fn cursor_bytes(&self, p: &Pos) -> Option<(Vec<u8>, Vec<u32>, usize)> {
+        let a = self.anchor(p);
+        Some((a.cursor?.encode(), a.inner, a.off))
+    }
+
+    /// The position a [`Replica::cursor_bytes`] stands for now.
+    pub(crate) fn cursor_pos(&self, bytes: &[u8], inner: Vec<u32>, off: usize) -> Option<Pos> {
+        let cursor = Cursor::decode(bytes).ok()?;
+        let ContainerID::Root { name, .. } = &cursor.container else { return None };
+        let story = *self.stories.iter().find(|(_, s)| s.root == name.as_str())?.0;
+        let a = Anchor { story, cursor: Some(cursor), inner, off, was: Pos { story, path: Path::top(0), off: 0 } };
+        Some(self.resolve(&a, &self.synced))
+    }
+}
+
+fn describe_difference(fresh: &Document, doc: &Document) -> String {
+    if fresh.body.len() != doc.body.len() {
+        return format!("body has {} blocks in the room, {} in the model", fresh.body.len(), doc.body.len());
+    }
+    for (i, (a, b)) in fresh.body.iter().zip(&doc.body).enumerate() {
+        if a != b {
+            return format!("body block {i} differs:\n room:  {a:?}\n model: {b:?}");
+        }
+    }
+    if fresh.parts.len() != doc.parts.len() {
+        return format!("{} parts in the room, {} in the model", fresh.parts.len(), doc.parts.len());
+    }
+    for (id, p) in &fresh.parts {
+        match doc.parts.get(id) {
+            Some(q) if q.kind == p.kind && q.body == p.body && q.blocks == p.blocks => {}
+            Some(q) => {
+                for (i, (a, b)) in p.blocks.iter().zip(&q.blocks).enumerate() {
+                    if a != b {
+                        return format!("part {id} block {i} differs:\n room:  {a:?}\n model: {b:?}");
+                    }
+                }
+                return format!("part {id} differs ({} blocks in the room, {} in the model)", p.blocks.len(), q.blocks.len());
+            }
+            None => return format!("part {id} is only in the room"),
+        }
+    }
+    let fields: [(&str, bool); 12] = [
+        ("styles", fresh.styles != doc.styles),
+        ("numbering", fresh.numbering != doc.numbering),
+        ("settings", fresh.settings != doc.settings),
+        ("comments", fresh.comments != doc.comments),
+        ("revisions", fresh.revisions != doc.revisions),
+        ("lastSection", fresh.last_section != doc.last_section),
+        ("core", fresh.core != doc.core),
+        ("sources", fresh.sources != doc.sources),
+        ("customProps", fresh.custom_props != doc.custom_props),
+        ("separators", fresh.footnote_separators != doc.footnote_separators || fresh.endnote_separators != doc.endnote_separators),
+        ("glossary", fresh.glossary != doc.glossary),
+        ("media", fresh.media != doc.media || fresh.passthrough != doc.passthrough),
+    ];
+    let differing: Vec<&str> = fields.iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect();
+    format!("the room and the model differ in: {}", differing.join(", "))
+}
