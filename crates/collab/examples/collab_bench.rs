@@ -77,13 +77,11 @@ fn main() {
 
     let target = doc.body.len() / 2;
     let target = (target..doc.body.len()).find(|&i| doc.body[i].as_para().is_some()).unwrap_or(target);
-    let mut off = 0usize;
     let mut flush = Vec::with_capacity(keys);
     let mut apply = Vec::with_capacity(keys);
     let mut sizes = Vec::with_capacity(keys);
     for step in 0..keys {
-        doc.insert_text(&Pos::body(target, off), "a", &CharProps::default()).expect("type");
-        off += 1;
+        doc.insert_text(&Pos::body(target, step), "a", &CharProps::default()).expect("type");
         let t = Instant::now();
         let wrote = a.flush(&doc, step as i64).expect("flush");
         flush.push(t.elapsed().as_secs_f64() * 1e3);
