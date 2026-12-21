@@ -27,6 +27,7 @@ crate name links to its source tree.
 | L2 | [`docx`](../crates/docx/src) | 37,376 | OOXML WordprocessingML reader/writer (Transitional and Strict), OMML, custom properties and preserved VBA parts |
 | L2 | [`formats`](../crates/formats/src) | 23,058 | TXT, Markdown, HTML, RTF, ODT and LaTeX import/export through the shared document model |
 | L2 | [`layout`](../crates/layout/src) | 35,990 | Paragraph line layout (`para`), page/section flow and table layout, then display-list generation (`display`); hit testing maps points to document positions. `para` owns shaping, breaks, tabs and line geometry; page flow composes paragraphs, tables, headers/footers, notes and floats. |
+| L3 | [`collab`](../crates/collab/src) | 15 | Real-time co-editing: the Loro CRDT document kept beside the model (Loro linked; schema to come) |
 | L3 | [`pdf`](../crates/pdf/src) | 4,513 | krilla PDF export: font subsets, selectable text, links, outline and tagging |
 | L3 | [`render`](../crates/render/src) | 4,499 | vello_cpu rasterizer: pages and thumbnails from the display list; PNG/JPEG |
 | L4 | [`engine`](../crates/engine/src) | 72,851 | `Session` and editing state; command registry in `cmd/`; file dispatch in `io`; catalog, keymap, recovery, ribbon model, speech and view state |
@@ -81,6 +82,7 @@ crate name links to its source tree.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-21 | trivial | Added L3 `collab` (Loro linked for real-time co-editing; no schema yet) |
 | 2026-12-11 | trivial | Documented the check for UI crates reached through resolved `craft` dependencies below L6 (#9650). |
 | 2026-12-05 | trivial | Documented the dependency layering rules enforced by `cargo xtask layers` and added `craft-ui`, `craft-ui-test-kit`, `craft-window` and `craft-update` to the below-L6 UI check (#6057) |
 | 2026-11-05 | trivial | `hostile_file_params_never_panic` runs `file.*`, `insert.picture` and `insert.textFromFile` with junk params and unusable paths (#3719) |

@@ -1,0 +1,13 @@
+[package]
+name = "wordcraft-collab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WordCraft real-time co-editing: the Loro CRDT document kept beside the document model"
+
+[lints]
+workspace = true
+
+[dependencies]
+loro = { workspace = true }
+wordcraft-doc = { workspace = true }
