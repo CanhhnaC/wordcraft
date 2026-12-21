@@ -12,7 +12,7 @@ use loro::cursor::{Cursor, Side};
 use loro::event::{Diff, DiffEvent};
 use loro::{
     ContainerID, EventTriggerKind, ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig, StyleConfigMap, Subscription, UndoItemMeta,
-    UndoManager,
+    UndoManager, ValueOrContainer,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,8 +23,8 @@ use crate::changes::Changes;
 use crate::entries::{self, Entry, Known, split, write_split};
 use crate::flat::Lookup;
 use crate::schema::{
-    ASIDE_ORIGIN, BODY, COMMENTS, FILES, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY, SETTINGS, STYLES,
-    SYSTEM_ORIGIN, TABLES, part_root,
+    ASIDE_ORIGIN, BODY, COMMENTS, EMBEDDED, FILES, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY, SETTINGS,
+    STYLES, SYSTEM_ORIGIN, TABLES, part_root,
 };
 use crate::story::{Story, Writer};
 
@@ -405,6 +405,7 @@ impl Replica {
             next_id: 0,
             _sub: sub,
         };
+        r.load_embedded();
         r.synced = r.read_everything();
         r
     }
@@ -583,6 +584,7 @@ impl Replica {
     pub fn apply(&mut self, doc: &mut Document, positions: &mut [Pos]) -> Result<Synced, Error> {
         let anchors: Vec<Anchor> = if self.link.has_pending() { positions.iter().map(|p| self.anchor(p)).collect() } else { Vec::new() };
         self.link.import_queued()?;
+        self.load_embedded();
         let inbox = std::mem::take(&mut *lock(&self.inbox));
         if inbox.is_empty() {
             return Ok(Synced::default());
@@ -889,6 +891,51 @@ impl Replica {
             return Ok(());
         }
         Err(describe_difference(&fresh, doc))
+    }
+
+    /// Writes the content this replica holds that others may not have into the room itself, under
+    /// [`EMBEDDED`], so a room made by a server from a file carries its pictures and files. A
+    /// person's session leaves this alone: content crosses by hash outside the room.
+    pub fn embed_uploads(&mut self) -> Result<(), Error> {
+        let map = self.link.doc.get_map(EMBEDDED);
+        for (hash, bytes) in self.take_uploads() {
+            map.insert(&hash, bytes.as_slice()).map_err(Error::loro)?;
+        }
+        self.link.doc.set_next_commit_origin(SYSTEM_ORIGIN);
+        self.link.doc.commit();
+        Ok(())
+    }
+
+    /// Takes in the content the room carries, whose hash is its key and checks out.
+    fn load_embedded(&mut self) {
+        let map = self.link.doc.get_map(EMBEDDED);
+        if map.is_empty() {
+            return;
+        }
+        for key in map.keys() {
+            let key = key.to_string();
+            if self.blobs.by_hash.contains_key(&key) {
+                continue;
+            }
+            let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = map.get(&key) else { continue };
+            if hex(&Sha256::digest(bytes.as_slice())) != key {
+                continue;
+            }
+            self.blobs.by_hash.insert(key.clone(), Arc::new(bytes.to_vec()));
+            if self.blobs.wanted.remove(&key) {
+                let mut inbox = lock(&self.inbox);
+                for name in [MEDIA, FILES] {
+                    let keys: Vec<String> = entries::all(&self.link.doc.get_map(name))
+                        .into_iter()
+                        .filter(|(_, e)| serde_json::from_str::<String>(&e.json).is_ok_and(|x| x == key))
+                        .map(|(k, _)| k)
+                        .collect();
+                    if !keys.is_empty() {
+                        inbox.maps.entry(name.to_string()).or_default().extend(keys);
+                    }
+                }
+            }
+        }
     }
 
     /// Hands the content of a picture or file the room refers to.

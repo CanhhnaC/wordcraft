@@ -9797,6 +9797,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wordcraft-headless"
+version = "0.21.0"
+dependencies = [
+ "wordcraft-collab",
+ "wordcraft-doc",
+ "wordcraft-docx",
+ "wordcraft-formats",
+ "zip 3.0.0",
+]
+
+[[package]]
 name = "wordcraft-layout"
 version = "0.21.0"
 dependencies = [
