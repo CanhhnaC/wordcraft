@@ -60,10 +60,6 @@ fn utf8_offsets_only_where_the_method_says_so() {
     let unmarked = text.slice_delta(emoji.start, emoji.end, PosType::Bytes).unwrap();
     assert!(matches!(&unmarked[..], [TextDelta::Insert { attributes: None, .. }]));
 
-    // Cursors are placed and resolved in scalar values.
-    let cursor = text.get_cursor(scalar(b_at), Side::Left).unwrap();
-    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, scalar(b_at));
-
     // Change events count scalar values too, on wasm32 as on the desktop (Loro's `wasm`
     // feature, which switches them to UTF-16, is off).
     doc.commit();
@@ -87,4 +83,14 @@ fn utf8_offsets_only_where_the_method_says_so() {
     doc.commit();
     assert_eq!(text.to_string(), para.text);
     assert_eq!(*retained.lock().unwrap(), vec![scalar(emoji.start)]);
+    drop(_sub);
+
+    // Cursors are placed and resolved in scalar values: an emoji typed before one moves it
+    // by one, not by four bytes or two UTF-16 units.
+    let b_at = para.text.find('b').unwrap();
+    let before = scalar(b_at);
+    let cursor = text.get_cursor(before, Side::Left).unwrap();
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, before);
+    text.insert_utf8(0, "😀").unwrap();
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, before + 1);
 }
