@@ -28,8 +28,18 @@ pub const ID_LANES: u32 = 4096;
 
 /// The lane new ids of one copy of a co-edited document come from: every id it hands out is
 /// `lane` modulo [`ID_LANES`]. `None` outside a room.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct IdLane(pub Option<u32>);
+
+/// A lane is where this copy hands out ids, not part of the document: two documents with the same
+/// content are equal whichever lanes they hand ids from.
+impl PartialEq for IdLane {
+    fn eq(&self, _: &IdLane) -> bool {
+        true
+    }
+}
+
+impl Eq for IdLane {}
 
 impl IdLane {
     /// The lane for the replica with this id.

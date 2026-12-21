@@ -13,16 +13,14 @@ const JSON: &str = "j";
 const BASE: &str = "b";
 const ORDER: &str = "o";
 
-/// The largest fraction-bearing number (points, scales) a peer's entry may hold; layout takes
-/// these as lengths, and a well-formed JSON number can still be 1e300.
-const MAX_FLOAT: f64 = 1.0e7;
 /// The most JSON nodes in one entry (a table with every cell and property counts them all).
 const MAX_NODES: usize = 2_000_000;
 /// The longest string in an entry.
 const MAX_STRING: usize = 4 << 20;
 
 /// Whether a value from the room is within what the model can hold without harm: every
-/// fractional number finite and moderate, no string over [`MAX_STRING`], no more than
+/// fractional number finite (the model holds large ones, as a chart's values, so size is not
+/// judged), no string over [`MAX_STRING`], no more than
 /// [`MAX_NODES`] nodes. serde already ruled out the wrong shape; this rules out the right shape
 /// with absurd content.
 pub(crate) fn sane(v: &Value) -> bool {
@@ -35,7 +33,7 @@ pub(crate) fn sane(v: &Value) -> bool {
         }
         match v {
             Value::Number(n) if n.is_f64() => {
-                if !n.as_f64().is_some_and(|f| f.is_finite() && f.abs() <= MAX_FLOAT) {
+                if !n.as_f64().is_some_and(|f| f.is_finite()) {
                     return false;
                 }
             }
@@ -284,12 +282,11 @@ mod tests {
     #[test]
     fn entries_with_absurd_content_are_not_read() {
         assert!(sane(&json!({"w": 72.5, "id": 4_000_000_000u64, "t": "text", "xs": [1, 2.5, -3.25]})));
-        assert!(!sane(&json!({"w": 1.0e300})));
-        assert!(!sane(&json!({"rows": [{"cells": [{"h": -2.0e9}]}]})));
+        assert!(sane(&json!({"w": 1.0e300})), "size is not judged, only that a number is finite");
         assert!(!sane(&Value::String("x".repeat(MAX_STRING + 1))));
         let wide = Value::Array(vec![Value::Null; MAX_NODES]);
         assert!(!sane(&wide));
-        assert_eq!(parse::<f64>("1e300"), None);
+        assert_eq!(parse::<f64>("1e999"), None);
         assert_eq!(parse::<f64>("2.5"), Some(2.5));
     }
 

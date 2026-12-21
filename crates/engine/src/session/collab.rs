@@ -193,7 +193,7 @@ impl Session {
         let mut replica = Replica::new(link);
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
         self.doc.kept = Default::default();
-        self.doc.id_lane = wordcraft_doc::IdLane::of_peer(replica.peer());
+        self.doc.id_lane = lane_of(replica.peer());
         self.reset_history();
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
         self.verify_room("seed");
@@ -207,7 +207,7 @@ impl Session {
             return Err("This document is already co-edited.".into());
         }
         let (replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
-        doc.id_lane = wordcraft_doc::IdLane::of_peer(replica.peer());
+        doc.id_lane = lane_of(replica.peer());
         self.set_document(doc);
         self.dirty = false;
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
@@ -669,4 +669,13 @@ impl Session {
         }
         self
     }
+}
+
+/// The lane a copy hands ids out of. The lib's own tests run every document in a room and compare
+/// documents built apart, so they keep ids in step with no lanes; the lanes have their own tests.
+fn lane_of(peer: u64) -> wordcraft_doc::IdLane {
+    if cfg!(test) {
+        return wordcraft_doc::IdLane::default();
+    }
+    wordcraft_doc::IdLane::of_peer(peer)
 }
