@@ -301,3 +301,24 @@ fn a_caret_crosses_as_presence() {
     assert_eq!(caret.anchor, at(0, 6));
     assert!(b.r.caret(&[1, 2, 3]).is_none());
 }
+
+#[test]
+fn a_seed_lands_after_the_empty_room_already_arrived() {
+    let link = Link::new();
+    link.receive(&Link::new().snapshot().unwrap());
+    let mut r = Replica::new(link);
+    let doc = Document::from_text("Hello world");
+    r.seed(&doc).unwrap();
+    r.check(&doc).unwrap();
+    let joined = Peer::join(&Peer { r, doc, step: 0, notices: Vec::new() });
+    assert_eq!(text(&joined.doc), ["Hello world"]);
+}
+
+#[test]
+fn a_room_that_already_holds_a_document_refuses_another_seed() {
+    let a = Peer::seed(Document::from_text("Hello world"));
+    let link = Link::new();
+    link.receive(&a.r.link().snapshot().unwrap());
+    let mut r = Replica::new(link);
+    assert!(matches!(r.seed(&Document::from_text("Other")), Err(wordcraft_collab::Error::NotEmpty)));
+}

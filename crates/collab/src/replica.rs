@@ -429,7 +429,8 @@ impl Replica {
 
     /// Writes `doc` into an empty room. Not an undo step for anyone.
     pub fn seed(&mut self, doc: &Document) -> Result<(), Error> {
-        if !self.is_empty() || self.link.has_pending() {
+        self.link.import_queued()?;
+        if !self.is_empty() {
             return Err(Error::NotEmpty);
         }
         self.link.doc.get_map(META).insert(SCHEMA_KEY, SCHEMA).map_err(Error::loro)?;
