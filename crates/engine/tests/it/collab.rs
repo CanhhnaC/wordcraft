@@ -411,6 +411,35 @@ fn three_sessions_converge_whatever_they_run_and_however_bytes_arrive() {
     }
 }
 
+/// The undo property: alone in a room, every command, Undo and Redo leaves the document and the
+/// selection exactly as the same commands do without a room. One case is left out: a command
+/// joined into the newest step (`random_step`'s kinds 12 and 13) while Redo is on offer. Without
+/// a room, Redo then puts back the step's snapshot and drops what the joined command typed; a
+/// room's Redo keeps it.
+#[test]
+fn alone_in_a_room_every_step_and_undo_matches_the_session_without_one() {
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    for seed_value in 0..seeds {
+        let text = "The quick brown fox\njumps over\nthe lazy dog";
+        let mut alone = Session::new(Document::from_text(text));
+        let mut roomed = seed(text);
+        let (mut r1, mut r2) = (Rng(seed_value), Rng(seed_value));
+        for step in 0..60 {
+            if alone.can_redo() && Rng(r1.0).below(14) >= 12 {
+                r1.below(14);
+                r2.below(14);
+                continue;
+            }
+            random_step(&mut alone, &mut r1, &mut Vec::new());
+            random_step(&mut roomed, &mut r2, &mut Vec::new());
+            assert!(alone.doc.same_content(&roomed.doc), "seed {seed_value} step {step}: {:?} vs {:?}", body(&alone), body(&roomed));
+            assert_eq!(alone.sel, roomed.sel, "seed {seed_value} step {step}");
+            assert_eq!((alone.can_undo(), alone.can_redo()), (roomed.can_undo(), roomed.can_redo()), "seed {seed_value} step {step}");
+        }
+        clean(&mut roomed);
+    }
+}
+
 /// `doc` seeded into a room and read back by someone who joins it, pictures handed over.
 fn through_a_room(doc: &Document) -> Result<Document, String> {
     use wordcraft_engine::collab::{Link, Replica};

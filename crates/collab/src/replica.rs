@@ -340,6 +340,9 @@ pub struct Replica {
     step: Arc<AtomicI64>,
     popped: Arc<Mutex<Vec<i64>>>,
     undo: UndoManager,
+    /// How many of the room's redo items, from the bottom, are no step's any more: the session
+    /// dropped its Redo after a step that changed nothing (a change would have dropped them).
+    redo_dead: usize,
     blobs: Blobs,
     next_id: u64,
     _sub: Subscription,
@@ -397,6 +400,7 @@ impl Replica {
             step,
             popped,
             undo,
+            redo_dead: 0,
             blobs: Blobs::default(),
             next_id: 0,
             _sub: sub,
@@ -479,6 +483,7 @@ impl Replica {
             self.link.doc.set_next_commit_origin(origin);
         }
         self.link.doc.commit();
+        self.redo_dead = self.redo_dead.min(self.undo.redo_count());
         self.synced = doc.clone();
         Ok(wrote)
     }
@@ -939,6 +944,12 @@ impl Replica {
         self.travel(doc, steps, positions, false)
     }
 
+    /// Leaves everything the room could redo now out of every later redo: the session dropped
+    /// its Redo.
+    pub fn forget_redo(&mut self) {
+        self.redo_dead = self.undo.redo_count();
+    }
+
     fn travel(&mut self, doc: &mut Document, steps: Range<i64>, positions: &mut [Pos], back: bool) -> Result<Option<i64>, Error> {
         let anchors: Vec<Anchor> = positions.iter().map(|p| self.anchor(p)).collect();
         lock(&self.popped).clear();
@@ -947,7 +958,7 @@ impl Replica {
             loop {
                 let top = if back { self.undo.top_undo_value() } else { self.undo.top_redo_value() };
                 let Some(LoroValue::I64(v)) = top else { return Ok(()) };
-                if !steps.contains(&v) {
+                if !steps.contains(&v) || (!back && self.undo.redo_count() <= self.redo_dead) {
                     return Ok(());
                 }
                 let did = if back { self.undo.undo() } else { self.undo.redo() }.map_err(Error::loro)?;

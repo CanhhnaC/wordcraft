@@ -15,6 +15,7 @@
 //! room ([`Replica::undo`]): the snapshot history keeps labels, selections and the bookkeeping a
 //! failed command is rolled back with, but its documents are not swapped back.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wordcraft_collab::{Error, Notice, Replica};
@@ -26,6 +27,9 @@ pub use wordcraft_collab::{Caret, Link};
 
 /// Why an edit is refused in a room this person may only read.
 pub const COLLAB_READ_ONLY: &str = "You can view this document but not edit it in this room.";
+
+/// How many undo steps remember whether anything arrived since their snapshot.
+const MAX_STAMPS: usize = 4096;
 
 /// Told once when the room refers to pictures or files this copy has not been handed yet.
 const MEDIA_MISSING: &str = "Some pictures or files in this document have not arrived yet; they appear once they do.";
@@ -64,6 +68,11 @@ pub(crate) struct Collab {
     rooms: Vec<CoEdit>,
     /// The number the next undo step's changes are tagged with in a room.
     next_step: i64,
+    /// How many times changes from elsewhere reached the model.
+    remote: u64,
+    /// For each undo step, `remote` when its undo or redo snapshot was taken: while nothing has
+    /// arrived since, that snapshot is exactly what Undo or Redo must give back.
+    stamps: BTreeMap<i64, u64>,
     /// Cloned into every edit snapshot: while one is alive, nothing from the room is applied.
     hold: Arc<()>,
     /// Run the main check after every flush and apply, collecting what it finds.
@@ -86,7 +95,20 @@ impl Collab {
 
     pub(crate) fn next_step(&mut self) -> i64 {
         self.next_step += 1;
+        self.stamp(self.next_step);
         self.next_step
+    }
+
+    /// Notes that step `step`'s snapshot was taken now. Only the newest steps are kept: an older
+    /// one's Undo takes the room's result, as when something arrived since.
+    fn stamp(&mut self, step: i64) {
+        if self.rooms.is_empty() {
+            return;
+        }
+        self.stamps.insert(step, self.remote);
+        while self.stamps.len() > MAX_STAMPS {
+            self.stamps.pop_first();
+        }
     }
 }
 
@@ -300,6 +322,7 @@ impl Session {
     /// Makes `doc`, the model with changes from elsewhere, the open document's: no undo step,
     /// and the positions the session holds where the text around them went.
     fn take_remote(&mut self, doc: Document, positions: Vec<Pos>) {
+        self.collab.remote += 1;
         self.doc = doc;
         self.put_positions(positions);
         self.column = None;
@@ -364,6 +387,11 @@ impl Session {
         let mut positions = self.held_positions();
         let mut doc = self.doc.clone();
         let replica = &mut self.collab.rooms[i].replica;
+        if back && self.redo.is_empty() {
+            // Nothing is left to redo here, so nothing the room could redo is anyone's step: a
+            // step that changed nothing dropped Redo without dropping the room's.
+            replica.forget_redo();
+        }
         let done = if back { replica.undo(&mut doc, first, &mut positions) } else { replica.redo(&mut doc, now, first..until, &mut positions) };
         let reached = match done {
             Ok(r) => r,
@@ -379,10 +407,21 @@ impl Session {
             _ => 0,
         };
         let list = if back { &self.history } else { &self.redo };
-        let target = list.len().checked_sub(steps).and_then(|n| list.get(n)).map(|u| &u.doc);
+        let target = list.len().checked_sub(steps).and_then(|n| list.get(n)).map(|u| u.doc.clone());
+        let moved: Vec<i64> = list.iter().rev().take(steps).map(|u| u.step).collect();
+        let alone = steps == 1 && self.collab.stamps.get(&first) == Some(&self.collab.remote);
         let untouched = match target {
             Some(d) if d.same_content(&self.doc) => {
-                self.doc = d.clone();
+                self.doc = d;
+                true
+            }
+            // Nothing arrived since the snapshot: where the room's undo put formatting at the edge
+            // of restored text differently, the snapshot is right, and the room is told so.
+            Some(d) if alone => {
+                self.doc = d;
+                if let Err(e) = self.collab.rooms[i].replica.flush_aside(&self.doc) {
+                    self.stop_room(i, &e);
+                }
                 true
             }
             _ => false,
@@ -394,6 +433,9 @@ impl Session {
             } else {
                 self.swap_redo(kept);
             }
+        }
+        for s in moved {
+            self.collab.stamp(s);
         }
         if !untouched {
             self.put_positions(positions);
