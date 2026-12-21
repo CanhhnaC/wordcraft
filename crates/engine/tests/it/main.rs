@@ -1,3 +1,4 @@
+mod collab;
 mod comment_anchors;
 mod comment_ids;
 mod content_controls;

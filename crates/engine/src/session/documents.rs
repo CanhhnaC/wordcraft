@@ -317,6 +317,7 @@ impl Session {
             others: _,
             order: _,
             untitled_count: _,
+            collab: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
         } = self;
@@ -437,10 +438,12 @@ impl Session {
         }
         crate::cmd::md_source::apply(self);
         let at = self.others.iter().position(|d| d.document_id == id).ok_or_else(|| unknown(id))?;
+        self.collab_sync();
         let mut d = self.others.swap_remove(at);
         self.swap_doc(&mut d);
         self.view.follow_prefs(&self.prefs);
         self.others.push(d);
+        self.collab_sync();
         Ok(())
     }
 
@@ -520,6 +523,7 @@ impl Session {
     /// and applying any pending Markdown Source text first.
     fn add(&mut self, mut doc: Document, untitled: u32) -> u64 {
         crate::cmd::md_source::apply(self);
+        self.collab_sync();
         doc.ensure_nonempty();
         let mut view = self.view.clone();
         view.outline.collapsed.clear();

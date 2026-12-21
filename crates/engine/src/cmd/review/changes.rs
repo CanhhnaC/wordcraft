@@ -179,6 +179,13 @@ pub(crate) struct ReviewTarget {
     pub(crate) scope: Option<Scope>,
 }
 
+impl ReviewTarget {
+    /// The change's selection, for moving it with the text when others edit the document.
+    pub(crate) fn sel_mut(&mut self) -> &mut Selection {
+        &mut self.sel
+    }
+}
+
 /// Which of the changes at the start of a table cell a change is: the table's formatting, its
 /// row's, the cell's, or the cell's tracked merge or split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

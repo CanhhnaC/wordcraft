@@ -1,0 +1,389 @@
+//! Co-editing an open document through a room (plan 4.4 and §8): sessions pass the room's bytes
+//! to each other by hand, with the main check on after every flush and apply.
+
+use serde_json::{Value, json};
+use wordcraft_doc::{Document, Pos, StoryRef};
+use wordcraft_engine::{COLLAB_READ_ONLY, CmdError, CollabLink, Session};
+
+fn seed(text: &str) -> Session {
+    let mut s = Session::new(Document::from_text(text));
+    s.collab_set_verify(true);
+    s.collab_seed(CollabLink::new()).unwrap();
+    assert!(s.collab_take_local().is_some(), "the seed goes to the room");
+    s
+}
+
+fn join(from: &Session) -> Session {
+    let link = CollabLink::new();
+    link.receive(&from.collab_link().unwrap().snapshot().unwrap());
+    let mut s = Session::new(Document::default());
+    s.collab_set_verify(true);
+    s.collab_join(link).unwrap();
+    s
+}
+
+fn run(s: &mut Session, id: &str, params: Value) {
+    s.run(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+}
+
+fn pass(from: &mut Session, to: &mut Session) {
+    if let Some(bytes) = from.collab_take_local() {
+        to.collab_receive(&bytes);
+    }
+}
+
+fn exchange(a: &mut Session, b: &mut Session) {
+    pass(a, b);
+    pass(b, a);
+}
+
+fn body(s: &Session) -> String {
+    s.doc.plain_text(StoryRef::Body)
+}
+
+fn clean(s: &mut Session) {
+    assert_eq!(s.collab_take_violations(), Vec::<String>::new());
+    assert_eq!(s.collab_check(), None);
+}
+
+#[test]
+fn typing_in_two_sessions_meets_in_one_room() {
+    let mut a = seed("Hello world");
+    let mut b = join(&a);
+    assert_eq!(body(&b), "Hello world");
+    assert!(!b.dirty);
+
+    run(&mut a, "caret.docEnd", json!({}));
+    run(&mut a, "text.insert", json!({"text": "!"}));
+    run(&mut b, "caret.docStart", json!({}));
+    run(&mut b, "text.insert", json!({"text": ">> "}));
+    run(&mut b, "text.newParagraph", json!({}));
+    exchange(&mut a, &mut b);
+
+    assert_eq!(body(&a), body(&b));
+    assert_eq!(body(&a), ">> \nHello world!");
+    assert!(a.doc.same_content(&b.doc));
+    clean(&mut a);
+    clean(&mut b);
+}
+
+#[test]
+fn undo_takes_back_only_this_persons_change_and_redo_puts_it_back() {
+    let mut a = seed("one two");
+    let mut b = join(&a);
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "text.insert", json!({"text": "AAA "}));
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "text.insert", json!({"text": " BBB"}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&a), "AAA one two BBB");
+    let both = a.doc.clone();
+
+    run(&mut a, "edit.undo", json!({}));
+    assert_eq!(body(&a), "one two BBB", "A's Undo leaves B's typing");
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&b), "one two BBB");
+
+    run(&mut a, "edit.redo", json!({}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&a), "AAA one two BBB");
+    assert!(a.doc.same_content(&both), "Undo then Redo is where it started");
+    assert!(b.doc.same_content(&both));
+
+    run(&mut b, "edit.undo", json!({}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&a), "AAA one two");
+    assert_eq!(body(&b), "AAA one two");
+    clean(&mut a);
+    clean(&mut b);
+}
+
+#[test]
+fn undo_with_nothing_of_ones_own_leaves_others_work() {
+    let mut a = seed("base");
+    let mut b = join(&a);
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "text.insert", json!({"text": " from b"}));
+    exchange(&mut a, &mut b);
+    let _ = a.run("edit.undo", &json!({}));
+    assert_eq!(body(&a), "base from b");
+    clean(&mut a);
+}
+
+#[test]
+fn a_second_document_keeps_out_of_the_first_ones_room() {
+    let mut a = seed("Shared");
+    let mut b = join(&a);
+    let shared = a.document_id();
+    let private = a.add_document(Document::from_text("Private"));
+    run(&mut a, "caret.docEnd", json!({}));
+    run(&mut a, "text.insert", json!({"text": " notes"}));
+    assert!(!a.collab_active(), "the new document has no room");
+    assert_eq!(a.collab_take_local(), None);
+
+    a.activate(shared).unwrap();
+    assert_eq!(body(&a), "Shared");
+    assert_eq!(a.collab_take_local(), None, "nothing of the other document went into the room");
+    run(&mut a, "caret.docEnd", json!({}));
+    run(&mut a, "text.insert", json!({"text": "!"}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&b), "Shared!");
+
+    run(&mut b, "caret.docStart", json!({}));
+    run(&mut b, "text.insert", json!({"text": "> "}));
+    let bytes = b.collab_take_local().unwrap();
+    let link = a.collab_link().unwrap();
+    a.activate(private).unwrap();
+    link.receive(&bytes);
+    a.collab_sync();
+    assert_eq!(body(&a), "Private notes", "bytes for the room never reach another document");
+    a.activate(shared).unwrap();
+    assert_eq!(body(&a), "> Shared!", "they arrive when the document is active again");
+    clean(&mut a);
+}
+
+#[test]
+fn nothing_arrives_while_an_edit_snapshot_is_alive() {
+    let mut a = seed("abc");
+    let mut b = join(&a);
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "text.insert", json!({"text": "XYZ"}));
+    let bytes = b.collab_take_local().unwrap();
+
+    let snap = a.edit_snapshot();
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "text.insert", json!({"text": "123"}));
+    a.collab_receive(&bytes);
+    assert_eq!(body(&a), "123abc", "held while the snapshot can still be restored");
+    a.restore(snap);
+    assert_eq!(body(&a), "abcXYZ", "the restore takes back only this person's change");
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&b), "abcXYZ");
+    clean(&mut a);
+    clean(&mut b);
+}
+
+#[test]
+fn a_failed_command_changes_nothing_in_the_room() {
+    let mut a = seed("abc");
+    let mut b = join(&a);
+    let before = a.collab_link().unwrap().version();
+    assert!(a.run("text.insert", &json!({"text": 42})).is_err());
+    assert_eq!(a.collab_take_local(), None);
+    assert_eq!(a.collab_link().unwrap().version(), before);
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&b), "abc");
+}
+
+#[test]
+fn a_reader_sees_changes_but_cannot_make_them() {
+    let mut a = seed("abc");
+    let mut b = join(&a);
+    b.collab_set_read_only(true);
+    let err = b.run("text.insert", &json!({"text": "x"})).unwrap_err();
+    assert!(matches!(err, CmdError::Disabled(ref m) if m.contains(COLLAB_READ_ONLY)), "{err}");
+    assert_eq!(body(&b), "abc");
+    run(&mut a, "caret.docEnd", json!({}));
+    run(&mut a, "text.insert", json!({"text": "d"}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&b), "abcd");
+    run(&mut b, "caret.docEnd", json!({}));
+    clean(&mut b);
+}
+
+#[test]
+fn the_caret_and_find_results_follow_text_typed_elsewhere() {
+    let mut a = seed("alpha beta gamma");
+    let mut b = join(&a);
+    run(&mut b, "edit.find", json!({"text": "gamma"}));
+    let found = b.find_results().to_vec();
+    assert_eq!(found, vec![(Pos::body(0, 11), Pos::body(0, 16))]);
+    run(&mut b, "caret.set", json!({"pos": Pos::body(0, 6)}));
+
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "text.insert", json!({"text": "12345"}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&b), "12345alpha beta gamma");
+    assert_eq!(b.sel.focus, Pos::body(0, 11), "the caret stays before \"beta\"");
+    assert_eq!(b.find.results, vec![(Pos::body(0, 16), Pos::body(0, 21))]);
+
+    run(&mut b, "text.insert", json!({"text": "_"}));
+    exchange(&mut a, &mut b);
+    assert_eq!(body(&a), "12345alpha _beta gamma");
+}
+
+#[test]
+fn other_peoples_carets_come_with_their_names_and_colours() {
+    let mut a = seed("Hello world");
+    let mut b = join(&a);
+    run(&mut a, "caret.set", json!({"pos": Pos::body(0, 6)}));
+    let presence = a.collab_presence().unwrap();
+    b.collab_set_participant("a", "Ann", [200, 40, 40], &presence);
+    let carets = b.collab_carets();
+    assert_eq!(carets.len(), 1);
+    assert_eq!((carets[0].name.as_str(), carets[0].color), ("Ann", [200, 40, 40]));
+    assert_eq!(carets[0].head, Pos::body(0, 6));
+
+    run(&mut b, "caret.docStart", json!({}));
+    run(&mut b, "text.insert", json!({"text": "Oh, "}));
+    assert_eq!(b.collab_carets()[0].head, Pos::body(0, 10), "the caret stays before \"world\"");
+    b.collab_remove_participant("a");
+    assert!(b.collab_carets().is_empty());
+    let _ = &mut a;
+}
+
+#[test]
+fn a_table_two_people_change_at_once_keeps_one_change_and_says_so() {
+    let mut a = seed("x");
+    run(&mut a, "insert.table", json!({"rows": 1, "cols": 2}));
+    let mut b = join(&a);
+    assert_eq!(a.collab_take_messages(), Vec::<String>::new());
+    run(&mut a, "text.insert", json!({"text": "from a"}));
+    assert!(a.sel.focus.path.cell().is_some(), "A's caret is in the table");
+    let t = b.doc.body.iter().position(|blk| matches!(**blk, wordcraft_doc::Block::Table(_))).unwrap();
+    let cell = Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 0, 1, 0]), 0);
+    run(&mut b, "caret.set", json!({"pos": cell}));
+    run(&mut b, "text.insert", json!({"text": "from b"}));
+    exchange(&mut a, &mut b);
+    pass(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    let told: Vec<String> = a.collab_take_messages().into_iter().chain(b.collab_take_messages()).collect();
+    assert!(!told.is_empty(), "someone is told a change was dropped");
+    clean(&mut a);
+    clean(&mut b);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+const WORDS: [&str; 6] = ["a", "bc", "def ", "é", "\u{1f600}", "xyz "];
+
+/// One random step of one person: a command, an undo group, a rollback or an input method's
+/// replacement. Bytes from the others may arrive while an edit snapshot is alive.
+fn random_step(s: &mut Session, rng: &mut Rng, mail: &mut Vec<Vec<u8>>) {
+    match rng.below(14) {
+        0..=3 => {
+            let w = WORDS[rng.below(WORDS.len())];
+            let _ = s.run("text.insert", &json!({"text": w}));
+        }
+        4 => {
+            let _ = s.run("text.newParagraph", &json!({}));
+        }
+        5 => {
+            let _ = s.run("text.backspace", &json!({}));
+        }
+        6 => {
+            let id = ["caret.left", "caret.right", "caret.docStart", "caret.docEnd", "caret.up", "caret.down"][rng.below(6)];
+            let _ = s.run(id, &json!({}));
+            for _ in 0..rng.below(4) {
+                let _ = s.run("caret.right", &json!({"extend": true}));
+            }
+        }
+        7 => {
+            let _ = s.run("format.bold", &json!({}));
+        }
+        8 => {
+            let _ = s.run("edit.undo", &json!({}));
+        }
+        9 => {
+            let _ = s.run("edit.redo", &json!({}));
+        }
+        10 => {
+            assert!(s.run("text.insert", &json!({"text": 7})).is_err());
+        }
+        11 => {
+            let snap = s.edit_snapshot();
+            let _ = s.run("text.insert", &json!({"text": "tmp"}));
+            if let Some(bytes) = mail.pop() {
+                s.collab_receive(&bytes);
+            }
+            s.restore(snap);
+        }
+        12 => {
+            if s.run("text.backspace", &json!({})).is_ok() {
+                s.join_next_ime_text_replacement();
+                let _ = s.run("text.insert", &json!({"text": "\u{1ea1}"}));
+            }
+        }
+        _ => {
+            s.join_next_undo();
+            let _ = s.run("text.insert", &json!({"text": "j"}));
+        }
+    }
+}
+
+fn converge(seed_value: u64) {
+    let mut rng = Rng(seed_value);
+    let first = seed("The quick brown fox\njumps over\nthe lazy dog");
+    let mut peers = vec![join(&first), join(&first), first];
+    peers.rotate_right(1);
+    let mut mail: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
+    for _ in 0..40 {
+        let p = rng.below(3);
+        random_step(&mut peers[p], &mut rng, &mut mail[p]);
+        if rng.below(3) == 0
+            && let Some(bytes) = peers[p].collab_take_local()
+        {
+            for (q, inbox) in mail.iter_mut().enumerate() {
+                if q != p {
+                    inbox.push(bytes.clone());
+                }
+            }
+        }
+        let q = rng.below(3);
+        if !mail[q].is_empty() {
+            let k = rng.below(mail[q].len());
+            let bytes = if rng.below(4) == 0 { mail[q][k].clone() } else { mail[q].swap_remove(k) };
+            peers[q].collab_receive(&bytes);
+        }
+    }
+    for (p, peer) in peers.iter_mut().enumerate() {
+        if let Some(bytes) = peer.collab_take_local() {
+            for (q, inbox) in mail.iter_mut().enumerate() {
+                if q != p {
+                    inbox.push(bytes.clone());
+                }
+            }
+        }
+    }
+    for (q, inbox) in mail.iter_mut().enumerate() {
+        while !inbox.is_empty() {
+            let k = rng.below(inbox.len());
+            let bytes = inbox.swap_remove(k);
+            peers[q].collab_receive(&bytes);
+        }
+    }
+    for p in &mut peers {
+        assert_eq!(p.collab_take_violations(), Vec::<String>::new(), "seed {seed_value}");
+        assert!(p.collab_active(), "seed {seed_value}: {:?}", p.collab_stopped());
+    }
+    for p in 1..3 {
+        assert_eq!(body(&peers[0]), body(&peers[p]), "seed {seed_value}");
+        assert!(peers[0].doc.same_content(&peers[p].doc), "seed {seed_value}");
+    }
+}
+
+#[test]
+fn three_sessions_converge_whatever_they_run_and_however_bytes_arrive() {
+    if let Ok(one) = std::env::var("WORDCRAFT_COLLAB_SEED") {
+        converge(one.parse().unwrap());
+        return;
+    }
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    for seed_value in 0..seeds {
+        converge(seed_value);
+    }
+}

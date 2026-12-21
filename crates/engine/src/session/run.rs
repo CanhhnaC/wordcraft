@@ -113,6 +113,7 @@ impl Session {
         } else if self.document_id == document_before {
             (self.pending, self.pending_at) = waiting_before;
         }
+        self.collab_sync();
         result
     }
 
@@ -143,6 +144,9 @@ impl Session {
             || (id == "text.insert" && ime_text_join.as_ref().is_some_and(|sel| sel == &self.sel));
         if let Some(why) = (spec.enabled)(self) {
             return Err(CmdError::Disabled(format!("{id}: {why}")));
+        }
+        if spec.mutates && self.collab_read_only() {
+            return Err(CmdError::Disabled(format!("{id}: {}", crate::session::COLLAB_READ_ONLY)));
         }
         // Restrict Editing: refused outright, or allowed as long as it only edits the exceptions.
         let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };

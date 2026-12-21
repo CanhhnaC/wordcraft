@@ -9728,6 +9728,7 @@ dependencies = [
  "thiserror 2.0.21",
  "winapi-util",
  "winsafe",
+ "wordcraft-collab",
  "wordcraft-doc",
  "wordcraft-docbin",
  "wordcraft-docx",

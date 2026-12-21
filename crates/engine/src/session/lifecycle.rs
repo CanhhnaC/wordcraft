@@ -31,7 +31,10 @@ impl Session {
     /// Start an editing session at the document beginning with empty history and
     /// default view, preferences and a yellow highlighter independent of document undo.
     pub fn new(doc: Document) -> Self {
-        Self::with_registry(doc, Arc::new(crate::cmd::registry()))
+        let s = Self::with_registry(doc, Arc::new(crate::cmd::registry()));
+        #[cfg(test)]
+        let s = s.with_test_room();
+        s
     }
 
     /// Initialise session defaults while sharing the immutable command registry with previews.
@@ -196,6 +199,7 @@ impl Session {
             others: Vec::new(),
             order: vec![document_id],
             untitled_count: 1,
+            collab: Default::default(),
         }
     }
 }

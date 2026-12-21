@@ -12,9 +12,11 @@ use crate::{CmdError, ImeEditOutcome, Registry};
 
 mod documents;
 mod views;
+pub use collab::{COLLAB_READ_ONLY, Caret, Link as CollabLink, Participant, RemoteCaret};
 pub use documents::{DocInfo, DocState};
 use documents::{document_id_mark, next_document_id, untitled_name};
 pub use views::WindowView;
+mod collab;
 mod history;
 mod ime;
 mod layout;
@@ -306,6 +308,8 @@ pub struct Session {
     order: Vec<u64>,
     /// Untitled documents made so far, for the next one's name (`Document3`).
     untitled_count: u32,
+    /// The rooms open documents are co-edited in.
+    collab: collab::Collab,
 }
 
 impl Session {
