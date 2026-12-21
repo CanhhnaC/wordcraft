@@ -231,10 +231,10 @@ impl Building {
     }
 }
 
-/// Reads blocks from `delta`, a slice of a story that starts at a block. `story_end` says the
-/// slice runs to the end of the story, where an unfinished paragraph ends and an empty last
-/// paragraph is added when the story would end in a table or hold nothing.
-pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, story_end: bool) -> Parsed {
+/// Reads blocks from `delta`, a slice of a story that starts at a block. `whole` says the slice
+/// is the whole story, which gets an empty paragraph when it holds nothing: a story the people
+/// in a room emptied between them still has a paragraph to type in.
+pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Parsed {
     let mut out = Parsed { blocks: Vec::new(), lens: Vec::new(), ids: Vec::new() };
     let mut cur = Building::new();
     let mut cached = None;
@@ -300,7 +300,7 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, story_end: bool) -> 
     if cur.toks > 0 {
         finish(&mut out, &mut cur);
     }
-    if story_end && !matches!(out.blocks.last().map(|b| &**b), Some(Block::Para(_))) {
+    if whole && out.blocks.is_empty() {
         out.blocks.push(Arc::new(Block::Para(Paragraph::new())));
         out.lens.push(0);
         out.ids.push(Ids::None);

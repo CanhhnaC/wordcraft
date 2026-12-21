@@ -252,9 +252,8 @@ impl Story {
         }
         let text_len = text.len_unicode();
         for &(first, last, from, len) in placed.iter().rev() {
-            let story_end = last == n;
-            let to = if story_end { text_len } else { (from + len).min(text_len) };
-            let parsed = flat::parse(&slice(text, from, to)?, look, story_end);
+            let to = if last == n { text_len } else { (from + len).min(text_len) };
+            let parsed = flat::parse(&slice(text, from, to)?, look, from == 0 && to == text_len);
             let mut fresh = parsed.blocks;
             for (k, b) in fresh.iter_mut().enumerate() {
                 if let Some(old) = blocks.get(first + k).filter(|_| first + k < last)
@@ -277,8 +276,8 @@ impl Story {
         for b in 0..self.spans.len() {
             let len = self.spans[b] as usize;
             if ids.iter().any(|id| self.ids[b].holds(id)) {
-                let story_end = b + 1 == self.spans.len();
-                let parsed = flat::parse(&slice(text, start, start + len)?, look, story_end);
+                let whole = start == 0 && b + 1 == self.spans.len();
+                let parsed = flat::parse(&slice(text, start, start + len)?, look, whole);
                 if parsed.blocks.len() == 1
                     && let (Some(fresh), Some(slot)) = (parsed.blocks.into_iter().next(), blocks.get_mut(b))
                     && **slot != *fresh
