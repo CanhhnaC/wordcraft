@@ -412,10 +412,9 @@ fn three_sessions_converge_whatever_they_run_and_however_bytes_arrive() {
 }
 
 /// The undo property: alone in a room, every command, Undo and Redo leaves the document and the
-/// selection exactly as the same commands do without a room. One case is left out: a command
-/// joined into the newest step (`random_step`'s kinds 12 and 13) while Redo is on offer. Without
-/// a room, Redo then puts back the step's snapshot and drops what the joined command typed; a
-/// room's Redo keeps it.
+/// selection exactly as the same commands do without a room. Alone, nothing arrives between a
+/// step and its undo, so where the room's result differs from the step's snapshot the snapshot
+/// is kept and the room is told; the room's own result is only checked where several people edit.
 #[test]
 fn alone_in_a_room_every_step_and_undo_matches_the_session_without_one() {
     let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
@@ -425,11 +424,6 @@ fn alone_in_a_room_every_step_and_undo_matches_the_session_without_one() {
         let mut roomed = seed(text);
         let (mut r1, mut r2) = (Rng(seed_value), Rng(seed_value));
         for step in 0..60 {
-            if alone.can_redo() && Rng(r1.0).below(14) >= 12 {
-                r1.below(14);
-                r2.below(14);
-                continue;
-            }
             random_step(&mut alone, &mut r1, &mut Vec::new());
             random_step(&mut roomed, &mut r2, &mut Vec::new());
             assert!(alone.doc.same_content(&roomed.doc), "seed {seed_value} step {step}: {:?} vs {:?}", body(&alone), body(&roomed));
