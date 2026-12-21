@@ -3,6 +3,7 @@
 
 mod converge;
 mod hostile;
+mod proto;
 mod roundtrip;
 mod sync;
 

@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use wordcraft_doc::{Block, Blocks, CharProps, InlineObject, ParaProps, Paragraph, Run, SectionProps, Table};
 
+use crate::table::TableShape;
 use crate::schema::{BREAK, K_BREAK, K_OBJECT, K_SECTION, K_TABLE, P_CHAR, P_MARK, P_PARA, PLACEHOLDER};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,16 +179,16 @@ pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
 
 /// What a parsed slice needs from the rest of the room.
 pub(crate) trait Lookup {
-    fn table(&self, id: &str) -> Option<Table>;
+    fn table(&self, id: &str) -> Option<(Table, TableShape)>;
     fn object(&self, id: &str) -> Option<InlineObject>;
 }
 
 /// The table or inline objects a block holds, by their ids in the room.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Default)]
 pub(crate) enum Ids {
     #[default]
     None,
-    Table(String),
+    Table(Box<TableShape>),
     Objects(Vec<String>),
 }
 
@@ -195,7 +196,7 @@ impl Ids {
     pub(crate) fn holds(&self, id: &str) -> bool {
         match self {
             Ids::None => false,
-            Ids::Table(t) => t == id,
+            Ids::Table(t) => t.id == id,
             Ids::Objects(o) => o.iter().any(|x| x == id),
         }
     }
@@ -263,12 +264,18 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
                 if cur.toks > 0 {
                     finish(&mut out, &mut cur);
                 }
-                match look.table(&id) {
-                    Some(t) => out.blocks.push(Arc::new(Block::Table(t))),
-                    None => out.blocks.push(Arc::new(Block::Para(Paragraph::new()))),
-                }
+                let shape = match look.table(&id) {
+                    Some((t, shape)) => {
+                        out.blocks.push(Arc::new(Block::Table(t)));
+                        shape
+                    }
+                    None => {
+                        out.blocks.push(Arc::new(Block::Para(Paragraph::new())));
+                        TableShape { id: id.clone(), cols: Vec::new(), rows: Vec::new(), nested: false }
+                    }
+                };
                 out.lens.push(1);
-                out.ids.push(Ids::Table(id.clone()));
+                out.ids.push(Ids::Table(Box::new(shape)));
             }
             continue;
         }

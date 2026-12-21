@@ -7,15 +7,18 @@
 use std::sync::Arc;
 
 use loro::cursor::PosType;
-use loro::{LoroMap, LoroText, LoroValue, TextDelta};
-use wordcraft_doc::{Block, Blocks};
+use std::collections::{BTreeSet, HashMap};
+
+use loro::{LoroDoc, LoroMap, LoroText, LoroValue, TextDelta};
+use wordcraft_doc::{Block, Blocks, Table};
 
 use crate::Error;
 use crate::changes::Changes;
 use crate::diff::{Op, diff};
 use crate::entries::{self, Known};
 use crate::flat::{self, Attrs, Ids, Lookup, Tok};
-use crate::schema::{K_OBJECT, K_TABLE, OBJECTS, TABLES};
+use crate::schema::{K_OBJECT, K_TABLE};
+use crate::table::{self, TableShape};
 
 pub(crate) struct Story {
     pub root: String,
@@ -27,15 +30,18 @@ pub(crate) struct Story {
 /// What writing needs besides the text: the maps tables and inline objects live in, and how to
 /// name new ones.
 pub(crate) struct Writer<'a> {
-    pub tables: &'a LoroMap,
+    pub doc: &'a LoroDoc,
     pub objects: &'a LoroMap,
     pub known: &'a mut Known,
     pub peer: u64,
     pub next_id: &'a mut u64,
+    /// Roots of cells this copy wrote text to.
+    pub typed: &'a mut BTreeSet<String>,
+    pub depth: usize,
 }
 
 impl Writer<'_> {
-    fn fresh_id(&mut self) -> String {
+    pub(crate) fn fresh_id(&mut self) -> String {
         *self.next_id += 1;
         format!("{:x}.{}", self.peer, self.next_id)
     }
@@ -116,6 +122,14 @@ impl Story {
         let (old_toks, old_ids) = flat::tokens(&slice(text, start, old_end)?);
         let flat = flat::flatten(&new[prefix..new.len() - suffix]);
         let script = diff(&old_toks, &flat.toks);
+        let mut old_tables: HashMap<String, (&Table, TableShape)> = HashMap::new();
+        for b in prefix..old.len() - suffix {
+            if let Block::Table(t) = &*old[b]
+                && let Ids::Table(sh) = std::mem::take(&mut self.ids[b])
+            {
+                old_tables.insert(sh.id.clone(), (t, *sh));
+            }
+        }
 
         let mut ids: Vec<Option<String>> = vec![None; flat.toks.len()];
         let (mut i, mut j, mut at) = (0usize, 0usize, start);
@@ -146,14 +160,20 @@ impl Story {
         }
 
         let mut desired: Vec<Arc<Attrs>> = flat.attrs.clone();
+        let mut shapes: HashMap<String, TableShape> = HashMap::new();
         for &(k, table) in &flat.tables {
-            let Some(id) = &ids[k] else { continue };
-            put_entry(w, TABLES, id, table)?;
+            let Some(id) = ids[k].clone() else { continue };
+            let shape = match old_tables.remove(&id) {
+                Some((old_table, shape)) if table::same_table(old_table, table) => shape,
+                Some(old) => table::write(w, &id, Some(old), table)?,
+                None => table::write(w, &id, None, table)?,
+            };
             desired[k] = Arc::new(vec![(K_TABLE.to_string(), LoroValue::from(id.as_str()))]);
+            shapes.insert(id, shape);
         }
         for &(k, object) in &flat.objects {
             let Some(id) = &ids[k] else { continue };
-            put_entry(w, OBJECTS, id, object)?;
+            put_entry(w, id, object)?;
             let mut a = Attrs::clone(&desired[k]);
             a.push((K_OBJECT.to_string(), LoroValue::from(id.as_str())));
             a.sort_by(|x, y| x.0.cmp(&y.0));
@@ -167,7 +187,7 @@ impl Story {
             let toks = k..k + len as usize;
             k += len as usize;
             block_ids.push(match &*new[prefix + b] {
-                Block::Table(_) => ids.get(toks.start).cloned().flatten().map(Ids::Table).unwrap_or_default(),
+                Block::Table(_) => ids.get(toks.start).cloned().flatten().and_then(|id| shapes.remove(&id)).map(|s| Ids::Table(Box::new(s))).unwrap_or_default(),
                 Block::Para(_) => {
                     let o: Vec<String> = toks.filter(|&t| flat.toks[t] == Tok::Obj).filter_map(|t| ids[t].clone()).collect();
                     if o.is_empty() { Ids::None } else { Ids::Objects(o) }
@@ -269,22 +289,47 @@ impl Story {
         Ok(())
     }
 
-    /// Rebuilds the blocks holding one of `ids` (tables or inline objects whose entries changed).
-    pub(crate) fn read_ids(&mut self, text: &LoroText, blocks: &mut Blocks, ids: &[String], look: &dyn Lookup) -> Result<bool, Error> {
+    /// Whether a block of this story, or of a cell in it, holds one of `ids`.
+    fn holds_deep(&self, ids: &[String]) -> bool {
+        self.ids.iter().any(|i| match i {
+            Ids::Table(sh) => sh.rows.iter().any(|r| r.cells.iter().any(|c| c.story.holds_deep(ids))),
+            other => ids.iter().any(|id| other.holds(id)),
+        })
+    }
+
+    /// Rebuilds the blocks holding one of `ids` (inline objects whose entries changed), in cells too.
+    pub(crate) fn read_ids(&mut self, d: &LoroDoc, blocks: &mut Blocks, ids: &[String], look: &dyn Lookup) -> Result<bool, Error> {
+        let text = d.get_text(self.root.as_str());
         let mut changed = false;
         let mut start = 0usize;
         for b in 0..self.spans.len() {
             let len = self.spans[b] as usize;
-            if ids.iter().any(|id| self.ids[b].holds(id)) {
-                let whole = start == 0 && b + 1 == self.spans.len();
-                let parsed = flat::parse(&slice(text, start, start + len)?, look, whole);
-                if parsed.blocks.len() == 1
-                    && let (Some(fresh), Some(slot)) = (parsed.blocks.into_iter().next(), blocks.get_mut(b))
-                    && **slot != *fresh
-                {
-                    *slot = fresh;
-                    changed = true;
+            match &mut self.ids[b] {
+                Ids::Table(sh) => {
+                    if sh.rows.iter().any(|r| r.cells.iter().any(|c| c.story.holds_deep(ids)))
+                        && let Some(Block::Table(t)) = blocks.get_mut(b).map(Arc::make_mut)
+                    {
+                        for (r, row) in sh.rows.iter_mut().enumerate() {
+                            for (c, cell) in row.cells.iter_mut().enumerate() {
+                                if let Some(slot) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
+                                    changed |= cell.story.read_ids(d, &mut slot.blocks, ids, look)?;
+                                }
+                            }
+                        }
+                    }
                 }
+                held if ids.iter().any(|id| held.holds(id)) => {
+                    let whole = start == 0 && b + 1 == self.spans.len();
+                    let parsed = flat::parse(&slice(&text, start, start + len)?, look, whole);
+                    if parsed.blocks.len() == 1
+                        && let (Some(fresh), Some(slot)) = (parsed.blocks.into_iter().next(), blocks.get_mut(b))
+                        && **slot != *fresh
+                    {
+                        *slot = fresh;
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
             start += len;
         }
@@ -292,14 +337,14 @@ impl Story {
     }
 }
 
-fn put_entry<T: serde::Serialize>(w: &mut Writer<'_>, name: &'static str, id: &str, value: &T) -> Result<(), Error> {
+fn put_entry<T: serde::Serialize>(w: &mut Writer<'_>, id: &str, value: &T) -> Result<(), Error> {
     let Ok(json) = serde_json::to_string(value) else { return Ok(()) };
-    let map = if name == TABLES { w.tables } else { w.objects };
+    let map = w.objects;
     let held = map.get(id).as_ref().and_then(entries::read);
     if held.is_some_and(|e| e.json == json) {
         return Ok(());
     }
-    w.known.put(name, map, id, &json, None)
+    w.known.put(crate::schema::OBJECTS, map, id, &json, None)
 }
 
 fn live(v: &LoroValue) -> bool {

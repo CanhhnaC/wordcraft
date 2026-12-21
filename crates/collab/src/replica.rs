@@ -2,7 +2,8 @@
 //! matched. A sync writes what the model changed since then, imports what arrived, and rebuilds
 //! what that touched.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::{Cell as StdCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
@@ -24,9 +25,11 @@ use crate::entries::{self, Entry, Known, split, write_split};
 use crate::flat::Lookup;
 use crate::schema::{
     ASIDE_ORIGIN, BODY, COMMENTS, FILES, K_OBJECT, K_TABLE, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY,
-    SETTINGS, STYLES, SYSTEM_ORIGIN, TABLES, part_root,
+    SETTINGS, STYLES, SYSTEM_ORIGIN, TBL, part_root,
 };
+use crate::flat::Ids;
 use crate::story::{Story, Writer};
+use crate::table::{self, TableShape};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -133,6 +136,8 @@ impl Link {
 struct Inbox {
     texts: BTreeMap<String, Changes>,
     maps: BTreeMap<String, BTreeSet<String>>,
+    /// Tables whose maps or lists changed, with the entries of their map that did.
+    tables: BTreeMap<String, BTreeSet<String>>,
     meta: bool,
 }
 
@@ -143,6 +148,16 @@ impl Inbox {
             match &c.diff {
                 Diff::Text(d) => self.texts.entry(name.to_string()).or_default().add(d),
                 Diff::Map(_) if name.as_str() == META => self.meta = true,
+                Diff::Map(m) if name.starts_with("tbl:") => {
+                    if let Some(t) = table::table_of_root(name.as_str()) {
+                        self.tables.entry(t.to_string()).or_default().extend(m.updated.keys().map(|k| k.to_string()));
+                    }
+                }
+                Diff::List(_) if name.starts_with("rows:") || name.starts_with("cols:") => {
+                    if let Some(t) = table::table_of_root(name.as_str()) {
+                        self.tables.entry(t.to_string()).or_default();
+                    }
+                }
                 Diff::Map(m) => self.maps.entry(name.to_string()).or_default().extend(m.updated.keys().map(|k| k.to_string())),
                 _ => {}
             }
@@ -150,15 +165,14 @@ impl Inbox {
     }
 
     fn is_empty(&self) -> bool {
-        self.texts.is_empty() && self.maps.is_empty() && !self.meta
+        self.texts.is_empty() && self.maps.is_empty() && self.tables.is_empty() && !self.meta
     }
 }
 
 /// Something a person should be told after a sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// Two people changed the same table at once and only one change was kept (tables are
-    /// replaced whole for now).
+    /// Two people changed the same property of a table, row or cell at once and only one change was kept.
     Table,
     /// The same for a picture, chart or other inline object.
     Object,
@@ -168,12 +182,16 @@ pub enum Notice {
     Document,
     /// The same for a picture or embedded file's content.
     Media,
+    /// Someone removed a row, column, cell or table this copy had typed in; the removal was kept
+    /// and the text stays in the room, hidden, until the remover takes it back with Undo.
+    TableLoss,
 }
 
 impl Notice {
     pub fn message(self) -> &'static str {
         match self {
-            Notice::Table => "Someone else changed this table at the same time; only one of the changes to it was kept.",
+            Notice::Table => "Someone else changed the same setting of this table, a row or a cell at the same time; only one change was kept.",
+            Notice::TableLoss => "Someone removed a row, column, cell or table you had typed in; their removal was kept. Their Undo brings your text back.",
             Notice::Object => "Someone else changed the same picture or object at the same time; only one change was kept.",
             Notice::Part => "Someone else added a header, footer, note or text box at the same time; only one was kept.",
             Notice::Document => "Someone else changed the same document setting, style or comment at the same time; only one change was kept.",
@@ -237,16 +255,36 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-struct Maps<'a>(&'a LoroDoc);
+struct Maps<'a> {
+    doc: &'a LoroDoc,
+    depth: StdCell<usize>,
+    /// Tables read whole while this was in use.
+    fresh: RefCell<HashSet<String>>,
+}
+
+impl<'a> Maps<'a> {
+    fn new(doc: &'a LoroDoc) -> Maps<'a> {
+        Maps { doc, depth: StdCell::new(0), fresh: RefCell::new(HashSet::new()) }
+    }
+}
 
 impl Lookup for Maps<'_> {
-    fn table(&self, id: &str) -> Option<Table> {
-        let e = entries::read(&self.0.get_map(TABLES).get(id)?)?;
-        entries::parse(&e.json)
+    fn table(&self, id: &str) -> Option<(Table, TableShape)> {
+        let depth = self.depth.get();
+        if depth >= table::MAX_DEPTH {
+            return None;
+        }
+        self.depth.set(depth + 1);
+        let read = table::read(self.doc, self, id);
+        self.depth.set(depth);
+        if read.is_some() {
+            self.fresh.borrow_mut().insert(id.to_string());
+        }
+        read
     }
 
     fn object(&self, id: &str) -> Option<InlineObject> {
-        let e = entries::read(&self.0.get_map(OBJECTS).get(id)?)?;
+        let e = entries::read(&self.doc.get_map(OBJECTS).get(id)?)?;
         entries::parse(&e.json)
     }
 }
@@ -330,9 +368,7 @@ fn read_part(e: &Entry) -> Option<(PartKind, TextBody, String)> {
     Some((kind, body, root))
 }
 
-fn same_blocks(a: &[Arc<Block>], b: &[Arc<Block>]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
-}
+use table::same_blocks;
 
 fn empty_story() -> Blocks {
     vec![Arc::new(Block::Para(Paragraph::new()))]
@@ -355,6 +391,8 @@ pub struct Replica {
     story_limit: usize,
     blobs: Blobs,
     next_id: u64,
+    /// Roots of the cells this copy typed in: what it is told about if a table is removed from under it.
+    typed: BTreeSet<String>,
     _sub: Subscription,
 }
 
@@ -414,6 +452,7 @@ impl Replica {
             story_limit: MAX_STORY_CHARS,
             blobs: Blobs::default(),
             next_id: 0,
+            typed: BTreeSet::new(),
             _sub: sub,
         };
         r.synced = r.read_everything();
@@ -501,13 +540,12 @@ impl Replica {
 
     fn write_changes(&mut self, old: &Document, new: &Document) -> Result<bool, Error> {
         let d = &self.link.doc;
-        let tables = d.get_map(TABLES);
         let objects = d.get_map(OBJECTS);
         let peer = d.peer_id();
         let mut wrote = false;
 
         let body = self.stories.entry(StoryRef::Body).or_insert_with(|| Story::new(BODY.to_string()));
-        let mut w = Writer { tables: &tables, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id };
+        let mut w = Writer { doc: d, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id, typed: &mut self.typed, depth: 0 };
         wrote |= body.write(&d.get_text(BODY), &old.body, &new.body, &mut w)?;
 
         let parts = d.get_map(PARTS);
@@ -526,7 +564,7 @@ impl Replica {
             }
             let none: Blocks = Vec::new();
             let old_blocks = was.map(|p| &p.blocks).unwrap_or(&none);
-            let mut w = Writer { tables: &tables, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id };
+            let mut w = Writer { doc: d, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id, typed: &mut self.typed, depth: 0 };
             wrote |= story.write(&d.get_text(root.as_str()), old_blocks, &part.blocks, &mut w)?;
         }
         for id in old.parts.keys() {
@@ -632,19 +670,21 @@ impl Replica {
         if inbox.meta
             && let Some(v) = d.get_map(META).get(SCHEMA_KEY)
             && let Some(LoroValue::I64(s)) = v.as_value()
-            && *s > SCHEMA
+            && *s != SCHEMA
         {
-            return Err(Error::Schema(*s));
+            return Err(if *s > SCHEMA { Error::Schema(*s) } else { Error::OlderSchema(*s) });
         }
+        let look = Maps::new(&d);
         let reloaded = match inbox.maps.remove(PARTS) {
-            Some(keys) => self.read_parts(&d, doc, keys, notices),
+            Some(keys) => self.read_parts(&d, &look, doc, keys, notices),
             None => BTreeSet::new(),
         };
-        self.read_texts(&d, doc, &inbox.texts, &reloaded)?;
-        for (name, notice) in [(TABLES, Notice::Table), (OBJECTS, Notice::Object)] {
-            if let Some(keys) = inbox.maps.remove(name) {
-                self.read_held(&d, doc, name, keys, notice, notices)?;
-            }
+        let mut texts = inbox.texts;
+        let cells: BTreeMap<String, Changes> = texts.extract_if(.., |root, _| table::is_cell_root(root)).collect();
+        self.read_texts(&d, &look, doc, &texts, &reloaded)?;
+        self.read_tables(&d, &look, doc, &inbox.tables, &cells, notices)?;
+        if let Some(keys) = inbox.maps.remove(OBJECTS) {
+            self.read_held(&d, &look, doc, keys, notices)?;
         }
         for (name, keys) in inbox.maps {
             self.read_map(&d, doc, &name, keys, notices);
@@ -652,8 +692,73 @@ impl Replica {
         Ok(())
     }
 
-    fn read_parts(&mut self, d: &LoroDoc, doc: &mut Document, keys: BTreeSet<String>, notices: &mut Vec<Notice>) -> BTreeSet<StoryRef> {
-        let look = Maps(d);
+    /// Rebuilds the tables whose structure changed whole, and the cells whose text changed alone.
+    fn read_tables(
+        &mut self,
+        d: &LoroDoc,
+        look: &Maps<'_>,
+        doc: &mut Document,
+        dirty: &BTreeMap<String, BTreeSet<String>>,
+        cells: &BTreeMap<String, Changes>,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(), Error> {
+        if dirty.is_empty() && cells.is_empty() {
+            return Ok(());
+        }
+        for (t, keys) in dirty {
+            let map = d.get_map(table::tbl_root(t).as_str());
+            for key in keys {
+                let entry = map.get(key).as_ref().and_then(entries::read);
+                if self.known.arrived(TBL, &format!("{t}|{key}"), entry.as_ref()) {
+                    notices.push(Notice::Table);
+                }
+            }
+        }
+        let mut lost = false;
+        let mut order: Vec<&String> = dirty.keys().collect();
+        order.sort_by_key(|t| table::find_in(&self.stories, t).map_or(usize::MAX, |p| p.hops.len()));
+        for t in order {
+            if look.fresh.borrow().contains(t.as_str()) {
+                continue;
+            }
+            let Some(path) = table::find_in(&self.stories, t) else { continue };
+            let Some((story, blocks)) = table::descend(&mut self.stories, doc, &path) else { continue };
+            let b = path.block;
+            let Some((fresh_table, shape)) = table::read(d, look, t) else { continue };
+            let mut gone = Vec::new();
+            if let Ids::Table(old) = &story.ids[b] {
+                old.roots(&mut gone);
+            }
+            let mut now = Vec::new();
+            shape.roots(&mut now);
+            lost |= gone.iter().any(|r| !now.contains(r) && self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0);
+            let block = Block::Table(fresh_table);
+            if *blocks[b] != block {
+                blocks[b] = Arc::new(block);
+            }
+            story.ids[b] = Ids::Table(Box::new(shape));
+        }
+        for (root, changes) in cells {
+            let Some(t) = table::table_of_root(root) else { continue };
+            if look.fresh.borrow().contains(t) {
+                continue;
+            }
+            let Some(path) = table::find_in(&self.stories, t) else { continue };
+            let Some(hops) = table::cell_hops(&self.stories, &path, root) else { continue };
+            let Some((story, blocks)) = table::descend_hops(&mut self.stories, doc, path.story, &hops) else { continue };
+            let text = d.get_text(root.as_str());
+            if text.len_unicode() > self.story_limit {
+                return Err(Error::TooBig);
+            }
+            story.read_changes(&text, blocks, changes, look)?;
+        }
+        if lost {
+            notices.push(Notice::TableLoss);
+        }
+        Ok(())
+    }
+
+    fn read_parts(&mut self, d: &LoroDoc, look: &Maps<'_>, doc: &mut Document, keys: BTreeSet<String>, notices: &mut Vec<Notice>) -> BTreeSet<StoryRef> {
         let mut reloaded = BTreeSet::new();
         let parts = d.get_map(PARTS);
         for key in keys {
@@ -672,7 +777,7 @@ impl Replica {
             let blocks = if story.root != root || !doc.parts.contains_key(&id) {
                 *story = Story::new(root.clone());
                 reloaded.insert(story_key);
-                story.read_all(&d.get_text(root.as_str()), &look)
+                story.read_all(&d.get_text(root.as_str()), look)
             } else {
                 doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_else(empty_story)
             };
@@ -681,8 +786,7 @@ impl Replica {
         reloaded
     }
 
-    fn read_texts(&mut self, d: &LoroDoc, doc: &mut Document, texts: &BTreeMap<String, Changes>, reloaded: &BTreeSet<StoryRef>) -> Result<(), Error> {
-        let look = Maps(d);
+    fn read_texts(&mut self, d: &LoroDoc, look: &Maps<'_>, doc: &mut Document, texts: &BTreeMap<String, Changes>, reloaded: &BTreeSet<StoryRef>) -> Result<(), Error> {
         let roots: HashMap<String, StoryRef> = self.stories.iter().map(|(k, s)| (s.root.clone(), *k)).collect();
         for (root, changes) in texts {
             let story_key = match roots.get(root) {
@@ -705,32 +809,22 @@ impl Replica {
                     None => continue,
                 },
             };
-            story.read_changes(&text, blocks, changes, &look)?;
+            story.read_changes(&text, blocks, changes, look)?;
         }
         Ok(())
     }
 
-    /// Entries of tables or inline objects changed: rebuilds the blocks that hold them.
-    fn read_held(
-        &mut self,
-        d: &LoroDoc,
-        doc: &mut Document,
-        name: &'static str,
-        keys: BTreeSet<String>,
-        notice: Notice,
-        notices: &mut Vec<Notice>,
-    ) -> Result<(), Error> {
-        let look = Maps(d);
-        let map = d.get_map(name);
+    /// Entries of inline objects changed: rebuilds the blocks that hold them.
+    fn read_held(&mut self, d: &LoroDoc, look: &Maps<'_>, doc: &mut Document, keys: BTreeSet<String>, notices: &mut Vec<Notice>) -> Result<(), Error> {
+        let map = d.get_map(OBJECTS);
         for key in &keys {
             let entry = map.get(key).as_ref().and_then(entries::read);
-            if self.known.arrived(name, key, entry.as_ref()) {
-                notices.push(notice);
+            if self.known.arrived(OBJECTS, key, entry.as_ref()) {
+                notices.push(Notice::Object);
             }
         }
         let keys: Vec<String> = keys.into_iter().collect();
         for (story_key, story) in self.stories.iter_mut() {
-            let text = d.get_text(story.root.as_str());
             let blocks = match story_key {
                 StoryRef::Body => &mut doc.body,
                 StoryRef::Part(id) => match doc.parts.get_mut(id) {
@@ -738,7 +832,7 @@ impl Replica {
                     None => continue,
                 },
             };
-            story.read_ids(&text, blocks, &keys, &look)?;
+            story.read_ids(d, blocks, &keys, look)?;
         }
         Ok(())
     }
@@ -823,7 +917,7 @@ impl Replica {
     /// Reads the whole model from the room, setting up every story.
     fn read_everything(&mut self) -> Document {
         let d = self.link.doc.clone();
-        let look = Maps(&d);
+        let look = Maps::new(&d);
         let mut doc = Document::default();
         let mut body = Story::new(BODY.to_string());
         doc.body = body.read_all(&d.get_text(BODY), &look);
@@ -848,7 +942,7 @@ impl Replica {
         self.read_rest(&mut doc);
         doc.media = self.read_files(MEDIA);
         doc.passthrough = self.read_files(FILES);
-        for name in [PARTS, TABLES, OBJECTS, STYLES, NUMBERING, SETTINGS, COMMENTS, REST, MEDIA, FILES] {
+        for name in [PARTS, OBJECTS, STYLES, NUMBERING, SETTINGS, COMMENTS, REST, MEDIA, FILES] {
             for (key, e) in entries::all(&d.get_map(name)) {
                 self.known.seen(name, &key, &e.json);
             }
@@ -859,7 +953,7 @@ impl Replica {
     /// The model read afresh from the room, for checking that it matches the synced one.
     pub fn materialize(&self) -> Document {
         let d = self.link.doc.clone();
-        let look = Maps(&d);
+        let look = Maps::new(&d);
         let story = |root: &str| crate::flat::parse(&d.get_text(root).to_delta(), &look, true).blocks;
         let mut doc = Document::default();
         doc.body = story(BODY);
@@ -948,14 +1042,16 @@ impl Replica {
             return Ok(0);
         }
         let d = self.link.doc.clone();
-        let mut roots = vec![BODY.to_string()];
-        roots.extend(entries::all(&d.get_map(PARTS)).values().filter_map(read_part).map(|(_, _, root)| root));
+        let mut todo = vec![BODY.to_string()];
+        todo.extend(entries::all(&d.get_map(PARTS)).values().filter_map(read_part).map(|(_, _, root)| root));
         let (mut tables, mut objects) = (BTreeSet::new(), BTreeSet::new());
-        for root in roots {
+        while let Some(root) = todo.pop() {
             for seg in d.get_text(root.as_str()).to_delta() {
                 let TextDelta::Insert { attributes: Some(a), .. } = seg else { continue };
-                if let Some(LoroValue::String(id)) = a.get(K_TABLE) {
-                    tables.insert(id.to_string());
+                if let Some(LoroValue::String(id)) = a.get(K_TABLE)
+                    && tables.insert(id.to_string())
+                {
+                    todo.extend(table::roots_of(&d, id));
                 }
                 if let Some(LoroValue::String(id)) = a.get(K_OBJECT) {
                     objects.insert(id.to_string());
@@ -963,12 +1059,40 @@ impl Replica {
             }
         }
         let mut removed = 0;
-        for (name, held) in [(TABLES, tables), (OBJECTS, objects)] {
-            let map = d.get_map(name);
-            for key in entries::all(&map).into_keys().filter(|k| !held.contains(k)) {
-                self.known.delete(name, &map, &key)?;
-                removed += 1;
+        let map = d.get_map(OBJECTS);
+        for key in entries::all(&map).into_keys().filter(|k| !objects.contains(k)) {
+            self.known.delete(OBJECTS, &map, &key)?;
+            removed += 1;
+        }
+        let names: Vec<String> = match d.get_value() {
+            LoroValue::Map(m) => m.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        let stale: BTreeSet<String> = names.iter().filter(|n| n.starts_with("tbl:")).filter_map(|n| table::table_of_root(n)).filter(|t| !tables.contains(*t)).map(str::to_string).collect();
+        for t in stale {
+            let mut cleared = false;
+            for root in table::roots_of(&d, &t) {
+                let text = d.get_text(root.as_str());
+                let len = text.len_unicode();
+                if len > 0 {
+                    text.delete(0, len).map_err(Error::loro)?;
+                    cleared = true;
+                }
             }
+            let map = d.get_map(table::tbl_root(&t).as_str());
+            for key in entries::all(&map).into_keys() {
+                map.delete(&key).map_err(Error::loro)?;
+                cleared = true;
+            }
+            for name in [table::rows_root(&t), table::cols_root(&t)] {
+                let l = d.get_movable_list(name.as_str());
+                let n = l.len();
+                if n > 0 {
+                    l.delete(0, n).map_err(Error::loro)?;
+                    cleared = true;
+                }
+            }
+            removed += usize::from(cleared);
         }
         if removed > 0 {
             d.set_next_commit_origin(ASIDE_ORIGIN);

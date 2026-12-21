@@ -107,22 +107,40 @@ pub(crate) struct Known(HashMap<(&'static str, String), i64>);
 
 impl Known {
     pub(crate) fn put(&mut self, map_name: &'static str, map: &LoroMap, key: &str, json: &str, order: Option<i64>) -> Result<(), Error> {
+        self.put_scoped(map_name, key, map, key, json, order)
+    }
+
+    /// [`Known::put`] for a map that shares its keys with others of the same `map_name`: `known_key` names the entry in what is remembered.
+    pub(crate) fn put_scoped(
+        &mut self,
+        map_name: &'static str,
+        known_key: &str,
+        map: &LoroMap,
+        key: &str,
+        json: &str,
+        order: Option<i64>,
+    ) -> Result<(), Error> {
+        let known_key = known_key.to_string();
         if nesting(json) > MAX_NESTING {
             return Err(Error::TooDeep);
         }
-        let base = self.0.get(&(map_name, key.to_string())).copied().unwrap_or(0);
+        let base = self.0.get(&(map_name, known_key.clone())).copied().unwrap_or(0);
         let mut items = vec![(JSON.to_string(), LoroValue::from(json)), (BASE.to_string(), LoroValue::I64(base))];
         if let Some(o) = order {
             items.push((ORDER.to_string(), LoroValue::I64(o)));
         }
         map.insert(key, LoroValue::Map(items.into())).map_err(Error::loro)?;
-        self.0.insert((map_name, key.to_string()), hash(json));
+        self.0.insert((map_name, known_key), hash(json));
         Ok(())
     }
 
     pub(crate) fn delete(&mut self, map_name: &'static str, map: &LoroMap, key: &str) -> Result<(), Error> {
+        self.delete_scoped(map_name, key, map, key)
+    }
+
+    pub(crate) fn delete_scoped(&mut self, map_name: &'static str, known_key: &str, map: &LoroMap, key: &str) -> Result<(), Error> {
         map.delete(key).map_err(Error::loro)?;
-        self.0.remove(&(map_name, key.to_string()));
+        self.0.remove(&(map_name, known_key.to_string()));
         Ok(())
     }
 

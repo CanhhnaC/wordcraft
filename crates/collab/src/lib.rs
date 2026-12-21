@@ -20,6 +20,7 @@ mod presence;
 mod replica;
 pub mod schema;
 mod story;
+mod table;
 
 use std::fmt;
 
@@ -34,6 +35,8 @@ pub enum Error {
     Loro(String),
     /// The room was written by a newer WordCraft whose schema this one can't read.
     Schema(i64),
+    /// The room was written by an older WordCraft whose layout this one does not read.
+    OlderSchema(i64),
     /// Seeding a room that already holds a document.
     NotEmpty,
     /// Something panicked while reading or writing; the model was left as it was.
@@ -55,6 +58,7 @@ impl fmt::Display for Error {
         match self {
             Error::Loro(e) => write!(f, "the co-editing document refused a change: {e}"),
             Error::Schema(v) => write!(f, "the room was written by a newer WordCraft (schema {v})"),
+            Error::OlderSchema(v) => write!(f, "the room was written by an older WordCraft (schema {v})"),
             Error::NotEmpty => write!(f, "the room already holds a document"),
             Error::Panic => write!(f, "co-editing hit an internal error"),
             Error::TooDeep => write!(f, "the document nests tables or objects deeper than co-editing can hold"),
