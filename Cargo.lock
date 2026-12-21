@@ -9933,7 +9933,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
- "wordcraft-collab",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",
