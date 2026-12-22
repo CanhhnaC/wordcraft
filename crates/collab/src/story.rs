@@ -39,12 +39,7 @@ fn note_gone(old: &[Ids], now: &[Ids], look: &dyn Lookup) {
 fn collect(ids: &[Ids], out: &mut Vec<String>) {
     for i in ids {
         if let Ids::Table(sh) = i {
-            for row in &sh.rows {
-                for cell in &row.cells {
-                    out.push(cell.story.root.clone());
-                    cell.story.collect_roots(out);
-                }
-            }
+            sh.roots(out);
         }
     }
 }
@@ -364,16 +359,7 @@ impl Story {
 
     /// The roots of every cell under this story's tables.
     pub(crate) fn collect_roots(&self, out: &mut Vec<String>) {
-        for i in &self.ids {
-            if let Ids::Table(sh) = i {
-                for row in &sh.rows {
-                    for cell in &row.cells {
-                        out.push(cell.story.root.clone());
-                        cell.story.collect_roots(out);
-                    }
-                }
-            }
-        }
+        collect(&self.ids, out);
     }
 
     /// Whether a block of this story, or of a cell in it, holds one of `ids`.

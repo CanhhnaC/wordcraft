@@ -108,10 +108,12 @@ impl TableShape {
         TableShape { id: id.to_string(), cols: Vec::new(), rows: Vec::new(), cut: false }
     }
 
+    /// The text roots of the table's cells and of the cells of tables in them.
     pub(crate) fn roots(&self, out: &mut Vec<String>) {
         for row in &self.rows {
             for cell in &row.cells {
                 out.push(cell.story.root.clone());
+                cell.story.collect_roots(out);
             }
         }
     }

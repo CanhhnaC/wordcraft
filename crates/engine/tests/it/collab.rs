@@ -1546,3 +1546,35 @@ fn a_row_whose_columns_were_all_replaced_elsewhere_still_has_cells() {
     clean(&mut a);
     clean(&mut b);
 }
+
+#[test]
+fn a_typist_in_a_nested_table_is_told_when_what_holds_it_is_removed() {
+    for command in ["table.deleteRow", "table.deleteColumn", "table.deleteTable"] {
+        for typing_first in [false, true] {
+            let mut a = numbered_table(3, 3);
+            in_cell(&mut a, 1, 1);
+            run(&mut a, "insert.table", json!({"rows": 2, "cols": 2}));
+            let mut b = join(&a);
+            pass(&mut a, &mut b);
+            in_nested(&mut a, 0, 0);
+            run(&mut a, "text.insert", json!({"text": "TYPED"}));
+            a.collab_take_messages();
+            in_cell(&mut b, 0, 1);
+            if command == "table.deleteRow" {
+                in_cell(&mut b, 1, 0);
+            }
+            run(&mut b, command, json!({}));
+            if typing_first {
+                pass(&mut a, &mut b);
+                pass(&mut b, &mut a);
+            } else {
+                pass(&mut b, &mut a);
+                pass(&mut a, &mut b);
+            }
+            let told = a.collab_take_messages();
+            assert!(told.iter().any(|m| m.contains("removed")), "{command} typing_first={typing_first}: {told:?}");
+            clean(&mut a);
+            clean(&mut b);
+        }
+    }
+}
