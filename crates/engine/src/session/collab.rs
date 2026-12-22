@@ -274,6 +274,7 @@ impl Session {
             return;
         }
         let doc = doc.unwrap_or(&self.doc);
+        c.replica.aim(&self.sel.focus);
         let done = if self.redo.is_empty() { c.replica.flush(doc, step) } else { c.replica.flush_aside(doc) };
         if let Err(e) = done {
             self.stop_room(i, &e);
@@ -294,6 +295,7 @@ impl Session {
         let step = self.collab_step();
         if !self.collab.rooms[i].read_only {
             let replica = &mut self.collab.rooms[i].replica;
+            replica.aim(&self.sel.focus);
             let done = if self.redo.is_empty() { replica.flush(&self.doc, step) } else { replica.flush_aside(&self.doc) };
             match done {
                 Ok(true) => self.verify_room("flush"),
@@ -387,6 +389,7 @@ impl Session {
         let mut positions = self.held_positions();
         let mut doc = self.doc.clone();
         let replica = &mut self.collab.rooms[i].replica;
+        replica.aim(&self.sel.focus);
         if back && self.redo.is_empty() {
             // Nothing is left to redo here, so nothing the room could redo is anyone's step: a
             // step that changed nothing dropped Redo without dropping the room's.
