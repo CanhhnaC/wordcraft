@@ -994,7 +994,7 @@ fn rejecting_while_another_types_in_the_same_change_loses_no_one_elses_revision(
     run(&mut a, "review.rejectAll", json!({}));
     for _ in 0..2 {
         for (x, y, z) in [(0, 1, 2), (1, 0, 2), (2, 0, 1)] {
-            let mut s = [&mut a, &mut b, &mut c];
+            let s = [&mut a, &mut b, &mut c];
             let bytes = s[x].collab_take_local();
             if let Some(bytes) = bytes {
                 s[y].collab_receive(&bytes);
@@ -1043,6 +1043,7 @@ fn three_people_tracking_and_undoing_converge_whatever_bytes_arrive() {
     tracking_round(true);
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn tracking_round(undoing: bool) {
     let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_REV_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(48);
     let (from, seeds) = match std::env::var("WORDCRAFT_COLLAB_SEED").ok().and_then(|s| s.parse::<u64>().ok()) {
@@ -1061,11 +1062,11 @@ fn tracking_round(undoing: bool) {
         }
         let first = author("P0", seed_as("alpha beta gamma delta", ids[0]));
         let (p1, p2) = (author("P1", join_as(&first, ids[1])), author("P2", join_as(&first, ids[2])));
-        let mut people = vec![first, p1, p2];
+        let mut people = [first, p1, p2];
         let mut mail: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
         let mut typist = std::collections::BTreeMap::new();
         let mut next = 0u32;
-        for step in 0..steps {
+        for _ in 0..steps {
             let p = rng.below(3);
             let s = &mut people[p];
             let roll = rng.below(10);
@@ -1108,9 +1109,9 @@ fn tracking_round(undoing: bool) {
                 }
                 _ => {}
             }
-            for q in 0..3 {
+            for (q, person) in people.iter_mut().enumerate() {
                 if rng.below(2) == 0
-                    && let Some(bytes) = people[q].collab_take_local()
+                    && let Some(bytes) = person.collab_take_local()
                 {
                     for (r, inbox) in mail.iter_mut().enumerate() {
                         if r != q {
@@ -1121,13 +1122,13 @@ fn tracking_round(undoing: bool) {
                 if !mail[q].is_empty() && rng.below(2) == 0 {
                     let k = rng.below(mail[q].len());
                     let bytes = if rng.below(4) == 0 { mail[q][k].clone() } else { mail[q].swap_remove(k) };
-                    people[q].collab_receive(&bytes);
+                    person.collab_receive(&bytes);
                 }
             }
         }
         for _ in 0..2 {
-            for q in 0..3 {
-                if let Some(bytes) = people[q].collab_take_local() {
+            for (q, person) in people.iter_mut().enumerate() {
+                if let Some(bytes) = person.collab_take_local() {
                     for (r, inbox) in mail.iter_mut().enumerate() {
                         if r != q {
                             inbox.push(bytes.clone());
@@ -1135,15 +1136,15 @@ fn tracking_round(undoing: bool) {
                     }
                 }
             }
-            for q in 0..3 {
+            for (q, person) in people.iter_mut().enumerate() {
                 while let Some(bytes) = mail[q].pop() {
-                    people[q].collab_receive(&bytes);
+                    person.collab_receive(&bytes);
                 }
             }
         }
-        for q in 0..3 {
-            assert_eq!(people[q].collab_take_violations(), Vec::<String>::new(), "seed {seed}: person {q}");
-            assert!(people[q].collab_active(), "seed {seed}: person {q} stopped: {:?}", people[q].collab_stopped());
+        for (q, person) in people.iter_mut().enumerate() {
+            assert_eq!(person.collab_take_violations(), Vec::<String>::new(), "seed {seed}: person {q}");
+            assert!(person.collab_active(), "seed {seed}: person {q} stopped: {:?}", person.collab_stopped());
         }
         for q in 1..3 {
             assert!(

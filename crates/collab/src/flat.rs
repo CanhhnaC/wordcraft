@@ -273,7 +273,7 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
                 if cur.toks > 0 {
                     finish(&mut out, &mut cur);
                 }
-                let shape = match look.table(&id) {
+                let shape = match look.table(id) {
                     Some((t, shape)) => {
                         out.blocks.push(Arc::new(Block::Table(t)));
                         shape

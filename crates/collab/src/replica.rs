@@ -126,15 +126,14 @@ impl Link {
     /// one never keeps the rest out.
     fn import_queued(&self) -> Result<(), Error> {
         let queued = std::mem::take(&mut *lock(&self.queue));
-        if queued.len() > 1 {
-            if let Ok(Ok(detail)) = catch_unwind(AssertUnwindSafe(|| self.doc.import_batch_detailed(&queued)))
-                && detail.rollback_error.is_none()
-            {
-                return match detail.blobs.into_iter().find_map(|b| if let ImportBlobOutcome::Failed(e) = b { Some(e) } else { None }) {
-                    Some(e) => Err(Error::loro(e)),
-                    None => Ok(()),
-                };
-            }
+        if queued.len() > 1
+            && let Ok(Ok(detail)) = catch_unwind(AssertUnwindSafe(|| self.doc.import_batch_detailed(&queued)))
+            && detail.rollback_error.is_none()
+        {
+            return match detail.blobs.into_iter().find_map(|b| if let ImportBlobOutcome::Failed(e) = b { Some(e) } else { None }) {
+                Some(e) => Err(Error::loro(e)),
+                None => Ok(()),
+            };
         }
         let mut failed = None;
         for bytes in queued {

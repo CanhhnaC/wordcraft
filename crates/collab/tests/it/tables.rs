@@ -275,17 +275,17 @@ fn typing_survives_rows_columns_and_moves_made_at_once() {
                 watch(&peers, &mut seen, &mut last, &format!("step {step} receive on peer {q}"), &typed);
             }
         }
-        for p in 0..3 {
-            let bytes = peers[p].take();
+        for (p, peer) in peers.iter_mut().enumerate() {
+            let bytes = peer.take();
             for (q, inbox) in mail.iter_mut().enumerate() {
                 if q != p {
                     inbox.push(bytes.clone());
                 }
             }
         }
-        for q in 0..3 {
+        for (q, peer) in peers.iter_mut().enumerate() {
             while let Some(bytes) = mail[q].pop() {
-                peers[q].receive(&bytes);
+                peer.receive(&bytes);
             }
         }
         for p in 1..3 {

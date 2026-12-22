@@ -95,15 +95,6 @@ pub(crate) fn nested(rows: &[RowShape]) -> bool {
 }
 
 impl TableShape {
-    /// Every cell story, with the table-relative path (row, cell) it is at.
-    pub(crate) fn each_cell<'a>(&'a self, f: &mut dyn FnMut(usize, usize, &'a CellShape)) {
-        for (r, row) in self.rows.iter().enumerate() {
-            for (c, cell) in row.cells.iter().enumerate() {
-                f(r, c, cell);
-            }
-        }
-    }
-
     pub(crate) fn roots(&self, out: &mut Vec<String>) {
         for row in &self.rows {
             for cell in &row.cells {

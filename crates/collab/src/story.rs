@@ -167,8 +167,8 @@ impl Story {
         let region = &new[prefix..new.len() - suffix];
         let script = diff_at(&old_toks, &flat.toks, caret.and_then(|p| token_at(&flat.lens, region, prefix, p)));
         let mut old_tables: HashMap<String, (&Table, TableShape)> = HashMap::new();
-        for b in prefix..old.len() - suffix {
-            if let Block::Table(t) = &*old[b]
+        for (b, block) in old.iter().enumerate().take(old.len() - suffix).skip(prefix) {
+            if let Block::Table(t) = &**block
                 && let Ids::Table(sh) = std::mem::take(&mut self.ids[b])
             {
                 old_tables.insert(sh.id.clone(), (t, *sh));
