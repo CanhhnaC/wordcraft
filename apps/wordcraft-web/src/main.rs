@@ -14,6 +14,7 @@
 //! its own document (no iframe) with `data-host="page"` on the canvas, talking over DOM
 //! `CustomEvent`s on the canvas. `&author=` names the user for comments and tracked changes in
 //! either host mode.
+//! A hosted page can probe the co-editing byte path with `wordcraft:collab-probe` (`collab`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -23,6 +24,8 @@ mod prefs;
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(target_arch = "wasm32")]
+mod collab;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]

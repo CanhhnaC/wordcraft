@@ -22,6 +22,7 @@ craft = { workspace = true, features = ["web-api", "web-host", "platform-browser
 egui = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
+wordcraft-collab = { workspace = true }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }
 
