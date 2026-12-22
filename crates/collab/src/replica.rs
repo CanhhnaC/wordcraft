@@ -17,17 +17,18 @@ use loro::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use wordcraft_doc::{Block, Blocks, Comment, Document, InlineObject, Paragraph, Part, PartKind, Path, Pos, StoryRef, Table, TextBody};
+use wordcraft_doc::{Block, Blocks, Comment, Document, InlineObject, Paragraph, Part, PartKind, Path, Pos, Revision, StoryRef, Table, TextBody};
 
 use crate::Error;
 use crate::changes::Changes;
 use crate::entries::{self, Entry, Known, split, write_split};
-use crate::flat::Lookup;
-use crate::schema::{
-    ASIDE_ORIGIN, BODY, COMMENTS, FILES, K_OBJECT, K_TABLE, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, SCHEMA, SCHEMA_KEY,
-    SETTINGS, STYLES, SYSTEM_ORIGIN, TBL, part_root,
-};
 use crate::flat::Ids;
+use crate::flat::Lookup;
+use crate::revs;
+use crate::schema::{
+    ASIDE_ORIGIN, BODY, COMMENTS, FILES, K_OBJECT, K_TABLE, LOCAL_ORIGIN, MEDIA, META, NUMBERING, OBJECTS, P_CHAR, PARTS, REST, REVISIONS, SCHEMA,
+    SCHEMA_KEY, SETTINGS, STYLES, SYSTEM_ORIGIN, TBL, part_root,
+};
 use crate::story::{Story, Writer};
 use crate::table::{self, TableShape};
 
@@ -191,7 +192,9 @@ impl Notice {
     pub fn message(self) -> &'static str {
         match self {
             Notice::Table => "Someone else changed the same setting of this table, a row or a cell at the same time; only one change was kept.",
-            Notice::TableLoss => "Someone removed a row, column, cell or table you had typed in; their removal was kept. Their Undo brings your text back.",
+            Notice::TableLoss => {
+                "Someone removed a row, column, cell or table you had typed in; their removal was kept. Their Undo brings your text back."
+            }
             Notice::Object => "Someone else changed the same picture or object at the same time; only one change was kept.",
             Notice::Part => "Someone else added a header, footer, note or text box at the same time; only one was kept.",
             Notice::Document => "Someone else changed the same document setting, style or comment at the same time; only one change was kept.",
@@ -208,6 +211,9 @@ pub struct Synced {
     /// Wrote this replica's own changes.
     pub wrote: bool,
     pub notices: Vec<Notice>,
+    /// Where each revision of the model before this sync is in the model now (or that it is gone),
+    /// when the list of revisions changed its order or lost some.
+    pub revisions: Option<Vec<Option<u32>>>,
 }
 
 /// A position held across a sync: where in a story's text it was, and inside a table the rest of
@@ -302,13 +308,12 @@ pub const MAX_UNDO_STEPS: usize = 20_000;
 /// The most characters one story (the body, a note, a text box) may hold when read from the room.
 pub const MAX_STORY_CHARS: usize = 20_000_000;
 
-const REST_FIELDS: [&str; 8] = ["lastSection", "revisions", "core", "sources", "customProps", "footnoteSeparators", "endnoteSeparators", "glossary"];
+const REST_FIELDS: [&str; 7] = ["lastSection", "core", "sources", "customProps", "footnoteSeparators", "endnoteSeparators", "glossary"];
 
 fn rest_value(doc: &Document) -> Value {
     let v = |x: Result<Value, serde_json::Error>| x.unwrap_or(Value::Null);
     let mut m = serde_json::Map::new();
     m.insert("lastSection".into(), v(serde_json::to_value(&doc.last_section)));
-    m.insert("revisions".into(), v(serde_json::to_value(&doc.revisions)));
     m.insert("core".into(), v(serde_json::to_value(&doc.core)));
     m.insert("sources".into(), v(serde_json::to_value(&doc.sources)));
     m.insert("customProps".into(), v(serde_json::to_value(&doc.custom_props)));
@@ -320,7 +325,6 @@ fn rest_value(doc: &Document) -> Value {
 
 fn rest_differs(a: &Document, b: &Document) -> bool {
     a.last_section != b.last_section
-        || a.revisions != b.revisions
         || a.core != b.core
         || a.sources != b.sources
         || a.custom_props != b.custom_props
@@ -337,7 +341,6 @@ fn set_rest_field(doc: &mut Document, name: &str, value: Option<Value>) {
     let d: Document = serde_json::from_value(Value::Object(wrap)).unwrap_or_default();
     match name {
         "lastSection" => doc.last_section = d.last_section,
-        "revisions" => doc.revisions = d.revisions,
         "core" => doc.core = d.core,
         "sources" => doc.sources = d.sources,
         "customProps" => doc.custom_props = d.custom_props,
@@ -394,6 +397,15 @@ pub struct Replica {
     /// How many of the room's redo items, from the bottom, are no step's any more: the session
     /// dropped its Redo after a step that changed nothing (a change would have dropped them).
     redo_dead: usize,
+    /// The synced model with references to revisions as the room has them (see `revs`).
+    view: Document,
+    /// The room's number of each revision of the synced model, rising.
+    nums: Vec<u32>,
+    /// The highest revision number seen.
+    top_num: Option<u32>,
+    /// Whether the room has ever held a revision: from then on a reference to a revision that
+    /// is gone can sit in its text, and reading takes care of it.
+    had_revisions: bool,
     story_limit: usize,
     caret: Option<Pos>,
     blobs: Blobs,
@@ -456,6 +468,10 @@ impl Replica {
             popped,
             undo,
             redo_dead: 0,
+            view: Document::default(),
+            nums: Vec::new(),
+            top_num: None,
+            had_revisions: false,
             story_limit: MAX_STORY_CHARS,
             caret: None,
             blobs: Blobs::default(),
@@ -463,7 +479,10 @@ impl Replica {
             typed: BTreeSet::new(),
             _sub: sub,
         };
-        r.synced = r.read_everything();
+        let view = r.read_everything();
+        r.had_revisions = !r.nums.is_empty();
+        r.synced = if r.nums.is_empty() { view } else { revs::to_model(&view, &r.nums) };
+        r.view = if r.nums.is_empty() { r.synced.clone() } else { revs::to_room(&r.synced, &r.nums) };
         r
     }
 
@@ -531,16 +550,25 @@ impl Replica {
     }
 
     fn write(&mut self, doc: &Document, origin: &str) -> Result<bool, Error> {
-        let old = std::mem::take(&mut self.synced);
-        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, doc)));
+        let plan = if self.nums.is_empty() && doc.revisions.is_empty() {
+            None
+        } else {
+            Some(revs::plan(&self.synced.revisions, &self.nums, &doc.revisions, revs::lane_of(self.link.peer()), self.top_num))
+        };
+        let view = match &plan {
+            Some(p) => revs::to_room(doc, &p.nums),
+            None => doc.clone(),
+        };
+        let old = std::mem::take(&mut self.view);
+        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, &view, plan.as_ref())));
         let wrote = match result {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => {
-                self.synced = old;
+                self.view = old;
                 return Err(e);
             }
             Err(_) => {
-                self.synced = old;
+                self.view = old;
                 return Err(Error::Panic);
             }
         };
@@ -550,10 +578,15 @@ impl Replica {
         self.link.doc.commit();
         self.redo_dead = self.redo_dead.min(self.undo.redo_count());
         self.synced = doc.clone();
+        self.view = view;
+        if let Some(p) = plan {
+            self.top_num = self.top_num.into_iter().chain(p.nums.iter().copied()).max();
+            self.nums = p.nums;
+        }
         Ok(wrote)
     }
 
-    fn write_changes(&mut self, old: &Document, new: &Document) -> Result<bool, Error> {
+    fn write_changes(&mut self, old: &Document, new: &Document, revisions: Option<&revs::Plan>) -> Result<bool, Error> {
         let caret = self.caret.take();
         let caret = caret.as_ref();
         let d = &self.link.doc;
@@ -581,7 +614,8 @@ impl Replica {
             }
             let none: Blocks = Vec::new();
             let old_blocks = was.map(|p| &p.blocks).unwrap_or(&none);
-            let mut w = Writer { doc: d, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id, typed: &mut self.typed, depth: 0 };
+            let mut w =
+                Writer { doc: d, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id, typed: &mut self.typed, depth: 0 };
             wrote |= story.write(&d.get_text(root.as_str()), old_blocks, &part.blocks, caret.filter(|p| p.story == key), &mut w)?;
         }
         for id in old.parts.keys() {
@@ -603,6 +637,19 @@ impl Replica {
         }
         if rest_differs(old, new) {
             wrote |= write_split(&mut self.known, REST, &d.get_map(REST), &split(&rest_value(new)))?;
+        }
+        if let Some(plan) = revisions {
+            let map = d.get_map(REVISIONS);
+            for &j in &plan.put {
+                if let Ok(json) = serde_json::to_string(&new.revisions[j]) {
+                    self.known.put(REVISIONS, &map, &plan.nums[j].to_string(), &json, None)?;
+                    wrote = true;
+                }
+            }
+            for n in &plan.gone {
+                self.known.delete(REVISIONS, &map, &n.to_string())?;
+                wrote = true;
+            }
         }
         if old.comments != new.comments {
             let map = d.get_map(COMMENTS);
@@ -655,17 +702,7 @@ impl Replica {
         }
         let mut out = Synced::default();
         let before = doc.clone();
-        match catch_unwind(AssertUnwindSafe(|| self.read_inbox(doc, inbox, &mut out.notices))) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                *doc = before;
-                return Err(e);
-            }
-            Err(_) => {
-                *doc = before;
-                return Err(Error::Panic);
-            }
-        }
+        out.revisions = self.read_model(doc, inbox, &mut out.notices)?;
         out.changed = !doc.same_content(&before);
         self.synced = doc.clone();
         for (p, a) in positions.iter_mut().zip(&anchors) {
@@ -680,6 +717,31 @@ impl Replica {
         let mut s = self.apply(doc, positions)?;
         s.wrote = wrote;
         Ok(s)
+    }
+
+    /// Brings what arrived into `doc` (the model as of the last sync), reading in the room's
+    /// numbers for revisions and handing the model its own. A failure leaves `doc` as it was.
+    fn read_model(&mut self, doc: &mut Document, inbox: Inbox, notices: &mut Vec<Notice>) -> Result<Option<Vec<Option<u32>>>, Error> {
+        let nums_before = self.nums.clone();
+        let mut view = if nums_before.is_empty() && doc.revisions.is_empty() { doc.clone() } else { revs::to_room(doc, &nums_before) };
+        self.had_revisions |= !nums_before.is_empty();
+        match catch_unwind(AssertUnwindSafe(|| self.read_inbox(&mut view, inbox, notices))) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.nums = nums_before;
+                return Err(e);
+            }
+            Err(_) => {
+                self.nums = nums_before;
+                return Err(Error::Panic);
+            }
+        }
+        self.top_num = self.top_num.into_iter().chain(self.nums.iter().copied()).max();
+        self.had_revisions |= !self.nums.is_empty();
+        let model = if !self.had_revisions { view } else { revs::to_model(&view, &self.nums) };
+        self.view = if self.nums.is_empty() { model.clone() } else { revs::to_room(&model, &self.nums) };
+        *doc = model;
+        Ok((self.nums != nums_before).then(|| revs::shift(&nums_before, &self.nums)))
     }
 
     fn read_inbox(&mut self, doc: &mut Document, mut inbox: Inbox, notices: &mut Vec<Notice>) -> Result<(), Error> {
@@ -780,7 +842,14 @@ impl Replica {
         Ok(())
     }
 
-    fn read_parts(&mut self, d: &LoroDoc, look: &Maps<'_>, doc: &mut Document, keys: BTreeSet<String>, notices: &mut Vec<Notice>) -> BTreeSet<StoryRef> {
+    fn read_parts(
+        &mut self,
+        d: &LoroDoc,
+        look: &Maps<'_>,
+        doc: &mut Document,
+        keys: BTreeSet<String>,
+        notices: &mut Vec<Notice>,
+    ) -> BTreeSet<StoryRef> {
         let mut reloaded = BTreeSet::new();
         let parts = d.get_map(PARTS);
         for key in keys {
@@ -808,7 +877,14 @@ impl Replica {
         reloaded
     }
 
-    fn read_texts(&mut self, d: &LoroDoc, look: &Maps<'_>, doc: &mut Document, texts: &BTreeMap<String, Changes>, reloaded: &BTreeSet<StoryRef>) -> Result<(), Error> {
+    fn read_texts(
+        &mut self,
+        d: &LoroDoc,
+        look: &Maps<'_>,
+        doc: &mut Document,
+        texts: &BTreeMap<String, Changes>,
+        reloaded: &BTreeSet<StoryRef>,
+    ) -> Result<(), Error> {
         let roots: HashMap<String, StoryRef> = self.stories.iter().map(|(k, s)| (s.root.clone(), *k)).collect();
         for (root, changes) in texts {
             let story_key = match roots.get(root) {
@@ -837,7 +913,14 @@ impl Replica {
     }
 
     /// Entries of inline objects changed: rebuilds the blocks that hold them.
-    fn read_held(&mut self, d: &LoroDoc, look: &Maps<'_>, doc: &mut Document, keys: BTreeSet<String>, notices: &mut Vec<Notice>) -> Result<(), Error> {
+    fn read_held(
+        &mut self,
+        d: &LoroDoc,
+        look: &Maps<'_>,
+        doc: &mut Document,
+        keys: BTreeSet<String>,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(), Error> {
         let map = d.get_map(OBJECTS);
         for key in &keys {
             let entry = map.get(key).as_ref().and_then(entries::read);
@@ -865,6 +948,7 @@ impl Replica {
             NUMBERING => NUMBERING,
             SETTINGS => SETTINGS,
             COMMENTS => COMMENTS,
+            REVISIONS => REVISIONS,
             REST => REST,
             MEDIA => MEDIA,
             FILES => FILES,
@@ -884,6 +968,7 @@ impl Replica {
             NUMBERING => doc.numbering = Arc::new(parse_of(&map)),
             SETTINGS => doc.settings = parse_of(&map),
             REST => self.read_rest(doc),
+            REVISIONS => self.read_revisions(doc),
             COMMENTS => {
                 for key in &keys {
                     let Ok(id) = key.parse::<u32>() else { continue };
@@ -911,6 +996,21 @@ impl Replica {
                 }
             }
         }
+    }
+
+    fn revision_entries(&self) -> (Vec<Revision>, Vec<u32>) {
+        let mut all: Vec<(u32, Revision)> = entries::all(&self.link.doc.get_map(REVISIONS))
+            .into_iter()
+            .filter_map(|(k, e)| Some((k.parse::<u32>().ok()?, entries::parse::<Revision>(&e.json)?)))
+            .collect();
+        all.sort_by_key(|(n, _)| *n);
+        all.into_iter().map(|(n, r)| (r, n)).unzip()
+    }
+
+    fn read_revisions(&mut self, doc: &mut Document) {
+        let (revisions, nums) = self.revision_entries();
+        doc.revisions = revisions;
+        self.nums = nums;
     }
 
     fn read_rest(&self, doc: &mut Document) {
@@ -962,9 +1062,10 @@ impl Replica {
             }
         }
         self.read_rest(&mut doc);
+        self.read_revisions(&mut doc);
         doc.media = self.read_files(MEDIA);
         doc.passthrough = self.read_files(FILES);
-        for name in [PARTS, OBJECTS, STYLES, NUMBERING, SETTINGS, COMMENTS, REST, MEDIA, FILES] {
+        for name in [PARTS, OBJECTS, STYLES, NUMBERING, SETTINGS, COMMENTS, REVISIONS, REST, MEDIA, FILES] {
             for (key, e) in entries::all(&d.get_map(name)) {
                 self.known.seen(name, &key, &e.json);
             }
@@ -993,6 +1094,11 @@ impl Replica {
             }
         }
         self.read_rest(&mut doc);
+        let (revisions, nums) = self.revision_entries();
+        doc.revisions = revisions;
+        if self.had_revisions || !nums.is_empty() {
+            doc = revs::to_model(&doc, &nums);
+        }
         for (name, files) in [(MEDIA, &mut doc.media), (FILES, &mut doc.passthrough)] {
             for (key, e) in entries::all(&d.get_map(name)) {
                 if let Ok(h) = serde_json::from_str::<String>(&e.json)
@@ -1091,7 +1197,13 @@ impl Replica {
             LoroValue::Map(m) => m.keys().cloned().collect(),
             _ => Vec::new(),
         };
-        let stale: BTreeSet<String> = names.iter().filter(|n| n.starts_with("tbl:")).filter_map(|n| table::table_of_root(n)).filter(|t| !tables.contains(*t)).map(str::to_string).collect();
+        let stale: BTreeSet<String> = names
+            .iter()
+            .filter(|n| n.starts_with("tbl:"))
+            .filter_map(|n| table::table_of_root(n))
+            .filter(|t| !tables.contains(*t))
+            .map(str::to_string)
+            .collect();
         for t in stale {
             let mut cleared = false;
             for root in table::roots_of(&d, &t) {
@@ -1204,19 +1316,8 @@ impl Replica {
         let popped = std::mem::take(&mut *lock(&self.popped));
         let inbox = std::mem::take(&mut *lock(&self.inbox));
         if !inbox.is_empty() {
-            let before = doc.clone();
             let mut notices = Vec::new();
-            match catch_unwind(AssertUnwindSafe(|| self.read_inbox(doc, inbox, &mut notices))) {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    *doc = before;
-                    return Err(e);
-                }
-                Err(_) => {
-                    *doc = before;
-                    return Err(Error::Panic);
-                }
-            }
+            self.read_model(doc, inbox, &mut notices)?;
             self.synced = doc.clone();
             for (p, a) in positions.iter_mut().zip(&anchors) {
                 *p = self.resolve(a, doc);
@@ -1315,7 +1416,11 @@ fn summary(b: &Block) -> String {
             .collect();
         format!("{}{:?}:{}", c.props.span, c.props.vmerge, text.join("/"))
     };
-    let rows: Vec<String> = t.rows.iter().map(|r| format!("[{}|gb{} ga{}]", r.cells.iter().map(cell).collect::<Vec<_>>().join(" "), r.props.grid_before, r.props.grid_after)).collect();
+    let rows: Vec<String> = t
+        .rows
+        .iter()
+        .map(|r| format!("[{}|gb{} ga{}]", r.cells.iter().map(cell).collect::<Vec<_>>().join(" "), r.props.grid_before, r.props.grid_after))
+        .collect();
     format!("grid {:?} rows {}", t.grid, rows.join(" "))
 }
 

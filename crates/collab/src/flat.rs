@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use wordcraft_doc::{Block, Blocks, CharProps, InlineObject, ParaProps, Paragraph, Run, SectionProps, Table};
 
-use crate::table::TableShape;
 use crate::schema::{BREAK, K_BREAK, K_OBJECT, K_SECTION, K_TABLE, P_CHAR, P_MARK, P_PARA, PLACEHOLDER};
+use crate::table::TableShape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tok {

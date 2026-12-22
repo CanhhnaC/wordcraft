@@ -207,7 +207,9 @@ impl Story {
         let mut shapes: HashMap<String, TableShape> = HashMap::new();
         for &(k, table) in &flat.tables {
             let Some(id) = ids[k].clone() else { continue };
-            let here = caret.filter(|p| p.path.0.first().is_some_and(|&b| new.get(b as usize).is_some_and(|x| matches!(&**x, Block::Table(t) if std::ptr::eq(t, table)))));
+            let here = caret.filter(|p| {
+                p.path.0.first().is_some_and(|&b| new.get(b as usize).is_some_and(|x| matches!(&**x, Block::Table(t) if std::ptr::eq(t, table))))
+            });
             let shape = match old_tables.remove(&id) {
                 Some((old_table, shape)) if table::same_table(old_table, table) => shape,
                 Some(old) => table::write(w, &id, Some(old), table, here)?,
@@ -232,7 +234,9 @@ impl Story {
             let toks = k..k + len as usize;
             k += len as usize;
             block_ids.push(match &*new[prefix + b] {
-                Block::Table(_) => ids.get(toks.start).cloned().flatten().and_then(|id| shapes.remove(&id)).map(|s| Ids::Table(Box::new(s))).unwrap_or_default(),
+                Block::Table(_) => {
+                    ids.get(toks.start).cloned().flatten().and_then(|id| shapes.remove(&id)).map(|s| Ids::Table(Box::new(s))).unwrap_or_default()
+                }
                 Block::Para(_) => {
                     let o: Vec<String> = toks.filter(|&t| flat.toks[t] == Tok::Obj).filter_map(|t| ids[t].clone()).collect();
                     if o.is_empty() { Ids::None } else { Ids::Objects(o) }

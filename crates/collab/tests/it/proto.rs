@@ -180,6 +180,11 @@ fn many_root_texts_cost() {
         let upd = b.export(ExportMode::updates(&vv)).unwrap();
         let t4 = Instant::now();
         a.import(&upd).unwrap();
-        eprintln!("{rows}x{cols}: seed {seed:?}, snapshot {} KB, join {join:?}, read all {read:?} ({n}), local key {:?}, remote import {:?}", snap.len() / 1024, t3.elapsed(), t4.elapsed());
+        eprintln!(
+            "{rows}x{cols}: seed {seed:?}, snapshot {} KB, join {join:?}, read all {read:?} ({n}), local key {:?}, remote import {:?}",
+            snap.len() / 1024,
+            t3.elapsed(),
+            t4.elapsed()
+        );
     }
 }

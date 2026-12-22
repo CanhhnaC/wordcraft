@@ -300,7 +300,11 @@ fn table_step(s: &mut Session, rng: &mut Rng, who: usize, count: &mut usize, des
     match pick {
         0..=5 => {
             *count += 1;
-            let word = ['\u{4e00}', '\u{5e00}'].iter().enumerate().map(|(i, base)| char::from_u32(*base as u32 + (who * 1000 + *count) as u32 + i as u32 * 0x2000).unwrap()).collect::<String>();
+            let word = ['\u{4e00}', '\u{5e00}']
+                .iter()
+                .enumerate()
+                .map(|(i, base)| char::from_u32(*base as u32 + (who * 1000 + *count) as u32 + i as u32 * 0x2000).unwrap())
+                .collect::<String>();
             if s.run("text.insert", &json!({"text": word})).is_ok() {
                 typed.push(word);
             }
@@ -877,4 +881,289 @@ fn a_participants_name_is_cut_to_a_sane_length() {
     b.collab_remove_participant("p1");
     let told = b.collab_take_presence_events();
     assert!(matches!(&told[..], [wordcraft_engine::PresenceEvent::Left { name }] if name.chars().count() == 64), "{told:?}");
+}
+
+/// Each character of the body with who made it as a tracked insertion, if it still is one.
+fn tracked_inserts(s: &Session) -> Vec<(char, Option<String>)> {
+    let mut out = Vec::new();
+    for b in &s.doc.body {
+        let wordcraft_doc::Block::Para(p) = &**b else { continue };
+        let mut runs = p.runs.iter().flat_map(|r| std::iter::repeat_n(r.props.ins, r.len));
+        for c in p.text.chars() {
+            let ins = runs.by_ref().take(c.len_utf8()).last().flatten();
+            out.push((c, ins.and_then(|i| s.doc.revisions.get(i as usize)).map(|r| r.author.clone())));
+        }
+    }
+    out
+}
+
+fn seed_as(text: &str, peer: u64) -> Session {
+    let mut s = Session::new(Document::from_text(text));
+    s.collab_set_verify(true);
+    let link = CollabLink::new();
+    link.doc().set_peer_id(peer).unwrap();
+    s.collab_seed(link).unwrap();
+    assert!(s.collab_take_local().is_some());
+    s
+}
+
+fn join_as(from: &Session, peer: u64) -> Session {
+    let link = CollabLink::new();
+    link.doc().set_peer_id(peer).unwrap();
+    link.receive(&from.collab_link().unwrap().snapshot().unwrap());
+    let mut s = Session::new(Document::default());
+    s.collab_set_verify(true);
+    s.collab_join(link).unwrap();
+    s
+}
+
+fn author(name: &str, mut s: Session) -> Session {
+    s.author = name.to_string();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s
+}
+
+#[test]
+fn two_people_tracking_changes_at_once_each_keep_their_own_revision() {
+    for order in [false, true] {
+        let mut a = author("Ann", seed("one two three"));
+        let mut b = author("Bob", join(&a));
+        let mut c = author("Cy", join(&a));
+        run(&mut a, "caret.docStart", json!({}));
+        run(&mut a, "text.insert", json!({"text": "A"}));
+        run(&mut b, "caret.docEnd", json!({}));
+        run(&mut b, "text.insert", json!({"text": "B"}));
+        run(&mut c, "caret.docEnd", json!({}));
+        run(&mut c, "caret.left", json!({}));
+        run(&mut c, "text.insert", json!({"text": "C"}));
+        let (ma, mb, mc) = (a.collab_take_local().unwrap(), b.collab_take_local().unwrap(), c.collab_take_local().unwrap());
+        let all = [&ma, &mb, &mc];
+        for (s, skip) in [(&mut a, 0), (&mut b, 1), (&mut c, 2)] {
+            let mut order_of: Vec<usize> = (0..3).filter(|i| *i != skip).collect();
+            if order {
+                order_of.reverse();
+            }
+            for i in order_of {
+                s.collab_receive(all[i]);
+            }
+        }
+        assert!(a.doc.same_content(&b.doc) && b.doc.same_content(&c.doc), "order {order}: converge");
+        let t = tracked_inserts(&a);
+        for (ch, who) in [('A', "Ann"), ('B', "Bob"), ('C', "Cy")] {
+            let found = t.iter().find(|(c, _)| *c == ch).unwrap_or_else(|| panic!("{ch} is in the text"));
+            assert_eq!(found.1.as_deref(), Some(who), "order {order}: {ch} is {who}'s tracked insertion");
+        }
+        assert_eq!(a.doc.revisions.len(), 3, "order {order}: one revision each");
+        clean(&mut a);
+        clean(&mut b);
+        clean(&mut c);
+    }
+}
+
+#[test]
+fn accepting_all_while_another_tracks_a_new_change_keeps_the_new_change_tracked() {
+    let mut a = author("Ann", seed("one two"));
+    let mut b = author("Bob", join(&a));
+    run(&mut a, "caret.docEnd", json!({}));
+    run(&mut a, "text.insert", json!({"text": " AAA"}));
+    exchange(&mut a, &mut b);
+    run(&mut a, "review.acceptAll", json!({}));
+    run(&mut b, "caret.docStart", json!({}));
+    run(&mut b, "text.insert", json!({"text": "BBB "}));
+    exchange(&mut a, &mut b);
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc), "converge");
+    let t = tracked_inserts(&a);
+    assert!(t.iter().filter(|(c, _)| *c == 'B').all(|(_, w)| w.as_deref() == Some("Bob")), "Bob's insertion is still tracked as his: {t:?}");
+    assert!(t.iter().filter(|(c, _)| *c == 'A').all(|(_, w)| w.is_none()), "Ann's accepted insertion is plain text");
+    clean(&mut a);
+    clean(&mut b);
+}
+
+#[test]
+fn rejecting_while_another_types_in_the_same_change_loses_no_one_elses_revision() {
+    let mut a = author("Ann", seed("base"));
+    run(&mut a, "caret.docEnd", json!({}));
+    run(&mut a, "text.insert", json!({"text": " AAA"}));
+    let mut b = author("Bob", join(&a));
+    let mut c = author("Cy", join(&a));
+    run(&mut b, "caret.docStart", json!({}));
+    run(&mut b, "text.insert", json!({"text": "BBB "}));
+    run(&mut c, "caret.docStart", json!({}));
+    run(&mut c, "text.insert", json!({"text": "CCC "}));
+    run(&mut a, "review.rejectAll", json!({}));
+    for _ in 0..2 {
+        for (x, y, z) in [(0, 1, 2), (1, 0, 2), (2, 0, 1)] {
+            let mut s = [&mut a, &mut b, &mut c];
+            let bytes = s[x].collab_take_local();
+            if let Some(bytes) = bytes {
+                s[y].collab_receive(&bytes);
+                s[z].collab_receive(&bytes);
+            }
+        }
+    }
+    let violations = c.collab_take_violations();
+    assert!(
+        a.doc.same_content(&b.doc) && a.doc.same_content(&c.doc),
+        "converge: {:?} {:?} {:?}\n{:?}\n{:?}\n{:?}\n{:?} {:?} {:?} {:?}",
+        tracked_inserts(&a),
+        tracked_inserts(&b),
+        tracked_inserts(&c),
+        a.doc.revisions,
+        b.doc.revisions,
+        c.doc.revisions,
+        a.collab_stopped(),
+        b.collab_stopped(),
+        c.collab_stopped(),
+        violations
+    );
+    let t = tracked_inserts(&a);
+    for (ch, who) in [('B', "Bob"), ('C', "Cy")] {
+        assert!(t.iter().any(|(c, w)| *c == ch && w.as_deref() == Some(who)), "{ch} stays {who}'s tracked insertion: {t:?}");
+    }
+    clean(&mut a);
+    clean(&mut b);
+    clean(&mut c);
+}
+
+/// Three people track changes at once: typing, deleting, formatting, accepting, rejecting and
+/// undoing, with updates arriving late, twice and out of order. Everyone ends with the same
+/// document and the main check clean, and a character someone typed as a tracked insertion is
+/// never one of another person's.
+#[test]
+fn three_people_tracking_changes_converge_whatever_bytes_arrive() {
+    tracking_round(false);
+}
+
+/// The same with Undo and Redo. Loro's undo can re-assert a mark over a neighbour's character
+/// written at the same time (see the note on phase 5), so a character can then show as another
+/// person's tracked insertion: that is not checked here.
+#[test]
+fn three_people_tracking_and_undoing_converge_whatever_bytes_arrive() {
+    tracking_round(true);
+}
+
+fn tracking_round(undoing: bool) {
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_REV_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(48);
+    let (from, seeds) = match std::env::var("WORDCRAFT_COLLAB_SEED").ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(one) => (one, one + 1),
+        None => (0, seeds),
+    };
+    let steps: usize = std::env::var("WORDCRAFT_COLLAB_REV_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+    for seed in from..seeds {
+        let mut rng = Rng(seed ^ 0x5eed);
+        let mut ids = [seed.wrapping_mul(7919) + 11, seed.wrapping_mul(104729) + 5000, seed.wrapping_mul(1299709) + 123457];
+        let lane = |id: u64| wordcraft_doc::IdLane::of_peer(id).0;
+        for i in 1..3 {
+            while ids[..i].iter().any(|&other| lane(other) == lane(ids[i])) {
+                ids[i] += 1;
+            }
+        }
+        let first = author("P0", seed_as("alpha beta gamma delta", ids[0]));
+        let (p1, p2) = (author("P1", join_as(&first, ids[1])), author("P2", join_as(&first, ids[2])));
+        let mut people = vec![first, p1, p2];
+        let mut mail: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
+        let mut typist = std::collections::BTreeMap::new();
+        let mut next = 0u32;
+        for step in 0..steps {
+            let p = rng.below(3);
+            let s = &mut people[p];
+            let roll = rng.below(10);
+            match roll {
+                0..=3 => {
+                    next += 1;
+                    let ch = char::from_u32(0x4e00 + next).unwrap();
+                    typist.insert(ch, format!("P{p}"));
+                    let _ = s.run("caret.docStart", &json!({}));
+                    for _ in 0..rng.below(20) {
+                        let _ = s.run("caret.right", &json!({}));
+                    }
+                    let _ = s.run("text.insert", &json!({"text": ch.to_string()}));
+                }
+                4 | 5 => {
+                    let _ = s.run("caret.docStart", &json!({}));
+                    for _ in 0..rng.below(20) {
+                        let _ = s.run("caret.right", &json!({}));
+                    }
+                    let _ = s.run("text.deleteBackward", &json!({}));
+                }
+                6 => {
+                    let _ = s.run("caret.docStart", &json!({}));
+                    for _ in 0..rng.below(10) {
+                        let _ = s.run("caret.right", &json!({}));
+                    }
+                    for _ in 0..1 + rng.below(4) {
+                        let _ = s.run("caret.right", &json!({"extend": true}));
+                    }
+                    let _ = s.run("format.bold", &json!({}));
+                }
+                7 => {
+                    let _ = s.run(["review.acceptAll", "review.rejectAll"][rng.below(2)], &json!({}));
+                }
+                8 if undoing => {
+                    let _ = s.run("edit.undo", &json!({}));
+                }
+                _ if undoing => {
+                    let _ = s.run("edit.redo", &json!({}));
+                }
+                _ => {}
+            }
+            for q in 0..3 {
+                if rng.below(2) == 0
+                    && let Some(bytes) = people[q].collab_take_local()
+                {
+                    for (r, inbox) in mail.iter_mut().enumerate() {
+                        if r != q {
+                            inbox.push(bytes.clone());
+                        }
+                    }
+                }
+                if !mail[q].is_empty() && rng.below(2) == 0 {
+                    let k = rng.below(mail[q].len());
+                    let bytes = if rng.below(4) == 0 { mail[q][k].clone() } else { mail[q].swap_remove(k) };
+                    people[q].collab_receive(&bytes);
+                }
+            }
+        }
+        for _ in 0..2 {
+            for q in 0..3 {
+                if let Some(bytes) = people[q].collab_take_local() {
+                    for (r, inbox) in mail.iter_mut().enumerate() {
+                        if r != q {
+                            inbox.push(bytes.clone());
+                        }
+                    }
+                }
+            }
+            for q in 0..3 {
+                while let Some(bytes) = mail[q].pop() {
+                    people[q].collab_receive(&bytes);
+                }
+            }
+        }
+        for q in 0..3 {
+            assert_eq!(people[q].collab_take_violations(), Vec::<String>::new(), "seed {seed}: person {q}");
+            assert!(people[q].collab_active(), "seed {seed}: person {q} stopped: {:?}", people[q].collab_stopped());
+        }
+        for q in 1..3 {
+            assert!(
+                people[0].doc.same_content(&people[q].doc),
+                "seed {seed}: people 0 and {q} agree: {:?} {:?}",
+                tracked_inserts(&people[0]),
+                tracked_inserts(&people[q])
+            );
+        }
+        for (ch, who) in tracked_inserts(&people[0]) {
+            if let (Some(who), Some(made), false) = (who, typist.get(&ch), undoing) {
+                let lanes: Vec<u32> =
+                    people.iter().map(|p| wordcraft_doc::IdLane::of_peer(p.collab_link().unwrap().doc().peer_id()).0.unwrap()).collect();
+                assert_eq!(
+                    &who,
+                    made,
+                    "seed {seed}: {ch} was typed by {made}, tracked as {who}'s; lanes {lanes:?}; revisions {:?}",
+                    people[0].doc.revisions.iter().map(|r| &r.author).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
 }

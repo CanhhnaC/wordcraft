@@ -18,6 +18,7 @@ mod entries;
 mod flat;
 mod presence;
 mod replica;
+mod revs;
 pub mod schema;
 mod story;
 mod table;

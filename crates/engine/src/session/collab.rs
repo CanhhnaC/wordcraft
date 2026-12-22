@@ -408,6 +408,14 @@ impl Session {
                 if s.changed {
                     self.take_remote(doc, positions);
                 }
+                if let Some(moved) = &s.revisions
+                    && let Some(m) = self.pending_move.as_mut()
+                {
+                    match moved.get(m.rev as usize).copied().flatten() {
+                        Some(now) => m.rev = now,
+                        None => self.pending_move = None,
+                    }
+                }
                 self.collab.messages.extend(s.notices.into_iter().map(|n: Notice| RoomMessage::Dropped(n)));
                 self.note_missing();
                 self.verify_room("apply");

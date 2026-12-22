@@ -229,7 +229,13 @@ fn typing_survives_rows_columns_and_moves_made_at_once() {
             for (i, peer) in peers.iter().enumerate() {
                 let g = grid(&peer.doc).join("|");
                 for w in seen[i].iter() {
-                    assert!(g.contains(w.as_str()), "seed {seed}: peer {i} lost {w} at {what}\n before: {:?}\n after:  {g}\n hidden: {:?}\n lists: {}", last[i], peer.r.hidden_cell_text(), rows_of(peer));
+                    assert!(
+                        g.contains(w.as_str()),
+                        "seed {seed}: peer {i} lost {w} at {what}\n before: {:?}\n after:  {g}\n hidden: {:?}\n lists: {}",
+                        last[i],
+                        peer.r.hidden_cell_text(),
+                        rows_of(peer)
+                    );
                 }
                 for w in typed {
                     if g.contains(w.as_str()) && !seen[i].contains(w) {

@@ -207,7 +207,7 @@ impl<T> PartialEq for By<'_, T> {
 /// Matches the items of `new` to those of `old`: the same items by `eq` first (in order), then
 /// those between two matches by position. Returns the old index of each new item, if any, and the
 /// old items nothing matched.
-fn align<T>(old: &[&T], new: &[&T], eq: fn(&T, &T) -> bool, by_position: bool) -> (Vec<Option<usize>>, Vec<usize>) {
+pub(crate) fn align<T>(old: &[&T], new: &[&T], eq: fn(&T, &T) -> bool, by_position: bool) -> (Vec<Option<usize>>, Vec<usize>) {
     let o: Vec<By<T>> = old.iter().map(|x| By(*x, eq)).collect();
     let n: Vec<By<T>> = new.iter().map(|x| By(*x, eq)).collect();
     let mut pairs = vec![None; new.len()];
@@ -373,7 +373,11 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
     let old_rows: Vec<&Row> = old_t.map(|t| t.rows.iter().collect()).unwrap_or_default();
     let new_rows: Vec<&Row> = new.rows.iter().collect();
     let columns_changed = old_shape.cols.len() != new.cols();
-    let (pairs, deleted) = if old_t.is_some() { align(&old_rows, &new_rows, if columns_changed { same_content } else { same_row }, false) } else { (vec![None; new_rows.len()], Vec::new()) };
+    let (pairs, deleted) = if old_t.is_some() {
+        align(&old_rows, &new_rows, if columns_changed { same_content } else { same_row }, false)
+    } else {
+        (vec![None; new_rows.len()], Vec::new())
+    };
     let mut pairs = pairs;
     let mut moved_from: Vec<bool> = vec![false; old_rows.len()];
     if old_rows.len() <= 512 && new_rows.len() <= 512 {
@@ -427,16 +431,25 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
             let new_cols = to_cols(new, &new_sig, matched.iter().map(|m| m.1).collect());
             let oc: Vec<&Col> = old_cols.iter().collect();
             let nw: Vec<&Col> = new_cols.iter().collect();
-            let (cp, _) = align(&oc, &nw, |a, b| {
-                a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(|(x, y)| x.is_none() == y.is_none() && x.zip(*y).is_none_or(|(x, y)| same_cell(x, y)))
-            }, true);
+            let (cp, _) = align(
+                &oc,
+                &nw,
+                |a, b| {
+                    a.cells.len() == b.cells.len()
+                        && a.cells.iter().zip(&b.cells).all(|(x, y)| x.is_none() == y.is_none() && x.zip(*y).is_none_or(|(x, y)| same_cell(x, y)))
+                },
+                true,
+            );
             cp.into_iter().map(|p| p.map(|o| old_shape.cols[o].clone()).unwrap_or_else(|| w.fresh_id())).collect()
         }
         None => (0..nc).map(|_| w.fresh_id()).collect(),
     };
     reconcile(&cols_l, &new_cols)?;
     for (g, c) in new_cols.iter().enumerate() {
-        let json = new.grid.get(g).map_or_else(|| "null".to_string(), |x| serde_json::Number::from_f64(f64::from(*x)).map_or_else(|| "null".into(), |n| n.to_string()));
+        let json = new
+            .grid
+            .get(g)
+            .map_or_else(|| "null".to_string(), |x| serde_json::Number::from_f64(f64::from(*x)).map_or_else(|| "null".into(), |n| n.to_string()));
         let fields = BTreeMap::from([("v".to_string(), json)]);
         ent.set(w, &format!("w:{c}"), &fields)?;
     }
@@ -495,7 +508,9 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
             let none = empty_old();
             let before = if old_cell.is_some() { before } else { &none };
             if !same_blocks(before, &cell.blocks) || old_cell.is_none() {
-                let in_cell = caret.filter(|p| p.path.0.len() > 3 && p.path.0[1] as usize == j && p.path.0[2] as usize == k).map(|p| Pos::new(p.story, Path(p.path.0[3..].to_vec()), p.off));
+                let in_cell = caret
+                    .filter(|p| p.path.0.len() > 3 && p.path.0[1] as usize == j && p.path.0[2] as usize == k)
+                    .map(|p| Pos::new(p.story, Path(p.path.0[3..].to_vec()), p.off));
                 if story.write(&text, before, &cell.blocks, in_cell.as_ref(), w)? {
                     w.typed.insert(story.root.clone());
                 }
@@ -537,8 +552,10 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
         }
     }
     let (props, controls) = from_fields::<TableProps>(owners.get("t"));
-    let grid: Vec<f32> =
-        cols.iter().filter_map(|c| owners.get(format!("w:{c}").as_str()).and_then(|f| f.get("v")).and_then(Value::as_f64).map(|x| x as f32)).collect();
+    let grid: Vec<f32> = cols
+        .iter()
+        .filter_map(|c| owners.get(format!("w:{c}").as_str()).and_then(|f| f.get("v")).and_then(Value::as_f64).map(|x| x as f32))
+        .collect();
     let col_idx: HashMap<&str, usize> = cols.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
     let mut by_row: HashMap<&str, Vec<(&str, &BTreeMap<String, Value>)>> = HashMap::new();
     for (owner, fields) in &owners {
@@ -709,7 +726,11 @@ pub(crate) fn descend_hops<'a>(
     walk(story, blocks, hops)
 }
 
-pub(crate) fn descend<'a>(stories: &'a mut BTreeMap<StoryRef, Story>, doc: &'a mut Document, path: &TablePath) -> Option<(&'a mut Story, &'a mut Blocks)> {
+pub(crate) fn descend<'a>(
+    stories: &'a mut BTreeMap<StoryRef, Story>,
+    doc: &'a mut Document,
+    path: &TablePath,
+) -> Option<(&'a mut Story, &'a mut Blocks)> {
     descend_hops(stories, doc, path.story, &path.hops)
 }
 

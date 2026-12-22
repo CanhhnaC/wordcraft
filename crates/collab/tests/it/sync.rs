@@ -190,10 +190,20 @@ fn two_peers_typing_in_different_cells_of_one_table_keep_both() {
     assert!(a.notices.is_empty() && b.notices.is_empty());
     let grid = |p: &Peer| -> Vec<String> {
         let Block::Table(t) = &*p.doc.body[1] else { panic!("a table") };
-        t.rows.iter().flat_map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|b| match &**b {
-            Block::Para(p) => p.text.clone(),
-            Block::Table(_) => "<table>".into(),
-        }).collect::<String>())).collect()
+        t.rows
+            .iter()
+            .flat_map(|r| {
+                r.cells.iter().map(|c| {
+                    c.blocks
+                        .iter()
+                        .map(|b| match &**b {
+                            Block::Para(p) => p.text.clone(),
+                            Block::Table(_) => "<table>".into(),
+                        })
+                        .collect::<String>()
+                })
+            })
+            .collect()
     };
     assert_eq!(grid(&a), ["from a", "", "", "from b"]);
     assert_eq!(text(&a.doc), ["before", "<table>", "after"]);
