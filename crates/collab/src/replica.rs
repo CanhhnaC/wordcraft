@@ -725,6 +725,7 @@ impl Replica {
             let Some((story, blocks)) = table::descend(&mut self.stories, doc, &path) else { continue };
             let b = path.block;
             let Some((fresh_table, shape)) = table::read(d, look, t) else { continue };
+            look.fresh.borrow_mut().insert(t.clone());
             let mut gone = Vec::new();
             if let Ids::Table(old) = &story.ids[b] {
                 old.roots(&mut gone);
@@ -991,6 +992,7 @@ impl Replica {
             if story.len() != len {
                 return Err(format!("story {} spans {} scalars, its text {len}", story.root, story.len()));
             }
+            table::check_story(&self.link.doc, story)?;
         }
         let fresh = self.materialize();
         if fresh.same_content(doc) {
@@ -1099,6 +1101,25 @@ impl Replica {
             d.commit();
         }
         Ok(removed)
+    }
+
+    /// The cells of the room that hold text no table of the model shows (removed from under
+    /// whoever typed there): their roots and text. For tests and for support.
+    pub fn hidden_cell_text(&self) -> Vec<(String, String)> {
+        let mut live = Vec::new();
+        for story in self.stories.values() {
+            story.collect_roots(&mut live);
+        }
+        let live: BTreeSet<String> = live.into_iter().collect();
+        let LoroValue::Map(all) = self.link.doc.get_value() else { return Vec::new() };
+        let mut out = Vec::new();
+        for name in all.keys().filter(|n| table::is_cell_root(n)) {
+            let text = self.link.doc.get_text(name.as_str());
+            if text.len_unicode() > 0 && !live.contains(name.as_str()) {
+                out.push((name.to_string(), text.to_string().replace('\u{2029}', "/")));
+            }
+        }
+        out
     }
 
     /// Keeps only the newest `steps` of this replica's changes undoable (a room keeps
@@ -1259,12 +1280,36 @@ impl Replica {
     }
 }
 
+/// A table as rows of `span/text` per cell, for a message that fits on a screen.
+fn summary(b: &Block) -> String {
+    let Block::Table(t) = b else { return format!("{b:?}") };
+    let cell = |c: &wordcraft_doc::Cell| {
+        let text: Vec<String> = c
+            .blocks
+            .iter()
+            .map(|b| match &**b {
+                Block::Para(p) => p.text.clone(),
+                Block::Table(_) => "<table>".into(),
+            })
+            .collect();
+        format!("{}{:?}:{}", c.props.span, c.props.vmerge, text.join("/"))
+    };
+    let rows: Vec<String> = t.rows.iter().map(|r| format!("[{}|gb{} ga{}]", r.cells.iter().map(cell).collect::<Vec<_>>().join(" "), r.props.grid_before, r.props.grid_after)).collect();
+    format!("grid {:?} rows {}", t.grid, rows.join(" "))
+}
+
 fn describe_difference(fresh: &Document, doc: &Document) -> String {
     if fresh.body.len() != doc.body.len() {
         return format!("body has {} blocks in the room, {} in the model", fresh.body.len(), doc.body.len());
     }
     for (i, (a, b)) in fresh.body.iter().zip(&doc.body).enumerate() {
         if a != b {
+            if let (Block::Table(x), Block::Table(y)) = (&**a, &**b) {
+                let (sa, sb) = (summary(a), summary(b));
+                if sa != sb || x.props != y.props {
+                    return format!("body table {i} differs:\n room:  {sa}\n model: {sb}");
+                }
+            }
             return format!("body block {i} differs:\n room:  {a:?}\n model: {b:?}");
         }
     }

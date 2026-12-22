@@ -5,6 +5,7 @@ mod converge;
 mod hostile;
 mod proto;
 mod roundtrip;
+mod tables;
 mod sync;
 
 use std::sync::{Arc, Mutex};

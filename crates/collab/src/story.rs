@@ -289,6 +289,20 @@ impl Story {
         Ok(())
     }
 
+    /// The roots of every cell under this story's tables.
+    pub(crate) fn collect_roots(&self, out: &mut Vec<String>) {
+        for i in &self.ids {
+            if let Ids::Table(sh) = i {
+                for row in &sh.rows {
+                    for cell in &row.cells {
+                        out.push(cell.story.root.clone());
+                        cell.story.collect_roots(out);
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a block of this story, or of a cell in it, holds one of `ids`.
     fn holds_deep(&self, ids: &[String]) -> bool {
         self.ids.iter().any(|i| match i {

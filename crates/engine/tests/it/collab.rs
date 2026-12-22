@@ -233,7 +233,7 @@ fn other_peoples_carets_come_with_their_names_and_colours() {
 }
 
 #[test]
-fn a_table_two_people_change_at_once_keeps_one_change_and_says_so() {
+fn two_people_typing_in_different_cells_of_one_table_keep_both() {
     let mut a = seed("x");
     run(&mut a, "insert.table", json!({"rows": 1, "cols": 2}));
     let mut b = join(&a);
@@ -247,10 +247,183 @@ fn a_table_two_people_change_at_once_keeps_one_change_and_says_so() {
     exchange(&mut a, &mut b);
     pass(&mut a, &mut b);
     assert!(a.doc.same_content(&b.doc));
+    assert_eq!(cell_texts(&a), ["from a", "from b"]);
     let told: Vec<String> = a.collab_take_messages().into_iter().chain(b.collab_take_messages()).collect();
-    assert!(!told.is_empty(), "someone is told a change was dropped");
+    assert!(told.is_empty(), "nothing was dropped: {told:?}");
     clean(&mut a);
     clean(&mut b);
+}
+
+fn table_block(s: &Session) -> Option<usize> {
+    s.doc.body.iter().position(|blk| matches!(**blk, wordcraft_doc::Block::Table(_)))
+}
+
+fn cell_texts(s: &Session) -> Vec<String> {
+    let Some(t) = table_block(s) else { return Vec::new() };
+    let wordcraft_doc::Block::Table(t) = &*s.doc.body[t] else { return Vec::new() };
+    t.rows
+        .iter()
+        .flat_map(|r| r.cells.iter())
+        .map(|c| {
+            c.blocks
+                .iter()
+                .map(|b| match &**b {
+                    wordcraft_doc::Block::Para(p) => p.text.clone(),
+                    wordcraft_doc::Block::Table(_) => "<table>".into(),
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect()
+}
+
+fn in_cell(s: &mut Session, r: usize, c: usize) {
+    let Some(t) = table_block(s) else { return };
+    let pos = Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![t as u32, r as u32, c as u32, 0]), 0);
+    let _ = s.run("caret.set", &json!({"pos": pos}));
+}
+
+fn dims(s: &Session) -> (usize, usize) {
+    let Some(t) = table_block(s) else { return (0, 0) };
+    let wordcraft_doc::Block::Table(t) = &*s.doc.body[t] else { return (0, 0) };
+    (t.rows.len(), t.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0))
+}
+
+/// One random step in a table: put the caret in a random cell, then type, change the table's
+/// shape, move rows, shade, undo or redo.
+fn table_step(s: &mut Session, rng: &mut Rng, who: usize, count: &mut usize, destructive: bool, typed: &mut Vec<String>) {
+    let (rows, cols) = dims(s);
+    if rows > 0 && cols > 0 {
+        in_cell(s, rng.below(rows), rng.below(cols));
+    }
+    let pick = if destructive { rng.below(16) } else { [0, 1, 2, 3, 4, 6, 8, 12, 13][rng.below(9)] };
+    match pick {
+        0..=5 => {
+            *count += 1;
+            let word = ['\u{4e00}', '\u{5e00}'].iter().enumerate().map(|(i, base)| char::from_u32(*base as u32 + (who * 1000 + *count) as u32 + i as u32 * 0x2000).unwrap()).collect::<String>();
+            if s.run("text.insert", &json!({"text": word})).is_ok() {
+                typed.push(word);
+            }
+        }
+        6 => {
+            let _ = s.run(["table.insertRowAbove", "table.insertRowBelow"][rng.below(2)], &json!({}));
+        }
+        7 => {
+            let _ = s.run("table.deleteRow", &json!({}));
+        }
+        8 => {
+            let _ = s.run(["table.insertColumnLeft", "table.insertColumnRight"][rng.below(2)], &json!({}));
+        }
+        9 => {
+            let _ = s.run("table.deleteColumn", &json!({}));
+        }
+        10 => {
+            for _ in 0..1 + rng.below(2) {
+                let _ = s.run("caret.right", &json!({"extend": true}));
+            }
+            let _ = s.run("table.merge", &json!({}));
+        }
+        11 => {
+            let _ = s.run("table.split", &json!({"columns": 2, "rows": 1}));
+        }
+        12 => {
+            let _ = s.run("table.sort", &json!({"column": rng.below(3), "descending": rng.below(2) == 0}));
+        }
+        13 => {
+            let color = ["#ff0000", "#00ff00", "#0000ff"][rng.below(3)];
+            let _ = s.run("table.shading", &json!({"color": color}));
+        }
+        14 => {
+            let _ = s.run("edit.undo", &json!({}));
+        }
+        _ => {
+            let _ = s.run("edit.redo", &json!({}));
+        }
+    }
+}
+
+/// Three people edit one table with typing, rows, columns, merges, sorts, shading and undo, with
+/// bytes arriving late, repeated and out of order: they converge and the room never differs from
+/// the model.
+fn tables_converge(seed_value: u64, destructive: bool) {
+    let mut rng = Rng(seed_value);
+    let mut first = seed("start");
+    run(&mut first, "insert.table", json!({"rows": 2 + rng.below(2), "cols": 2 + rng.below(2)}));
+    let mut peers = vec![join(&first), join(&first), first];
+    peers.rotate_right(1);
+    let mut mail: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
+    let mut count = [0usize; 3];
+    let mut typed: Vec<String> = Vec::new();
+    for _ in 0..30 {
+        let p = rng.below(3);
+        table_step(&mut peers[p], &mut rng, p, &mut count[p], destructive, &mut typed);
+        if rng.below(2) == 0
+            && let Some(bytes) = peers[p].collab_take_local()
+        {
+            for (q, inbox) in mail.iter_mut().enumerate() {
+                if q != p {
+                    inbox.push(bytes.clone());
+                }
+            }
+        }
+        let q = rng.below(3);
+        if !mail[q].is_empty() {
+            let k = rng.below(mail[q].len());
+            let bytes = if rng.below(4) == 0 { mail[q][k].clone() } else { mail[q].swap_remove(k) };
+            peers[q].collab_receive(&bytes);
+        }
+    }
+    for (p, peer) in peers.iter_mut().enumerate() {
+        if let Some(bytes) = peer.collab_take_local() {
+            for (q, inbox) in mail.iter_mut().enumerate() {
+                if q != p {
+                    inbox.push(bytes.clone());
+                }
+            }
+        }
+    }
+    for (q, inbox) in mail.iter_mut().enumerate() {
+        while !inbox.is_empty() {
+            let k = rng.below(inbox.len());
+            let bytes = inbox.swap_remove(k);
+            peers[q].collab_receive(&bytes);
+        }
+    }
+    for p in &mut peers {
+        assert_eq!(p.collab_take_violations(), Vec::<String>::new(), "seed {seed_value}");
+        assert!(p.collab_active(), "seed {seed_value}: {:?}", p.collab_stopped());
+    }
+    for p in 1..3 {
+        assert_eq!(cell_texts(&peers[0]), cell_texts(&peers[p]), "seed {seed_value}");
+        assert!(peers[0].doc.same_content(&peers[p].doc), "seed {seed_value}");
+    }
+    if !destructive {
+        let all = cell_texts(&peers[0]).join("|");
+        for word in &typed {
+            assert!(all.contains(word.as_str()), "seed {seed_value}: {word} was typed and is gone: {all}");
+        }
+    }
+}
+
+#[test]
+fn three_sessions_editing_one_table_converge_whatever_bytes_arrive() {
+    if let Ok(one) = std::env::var("WORDCRAFT_COLLAB_SEED") {
+        tables_converge(one.parse().unwrap(), std::env::var_os("WORDCRAFT_COLLAB_ADDITIVE").is_none());
+        return;
+    }
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_TABLE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    for seed_value in 0..seeds {
+        tables_converge(seed_value, true);
+    }
+}
+
+/// With only typing, row and column inserts, sorts and shading, no one's typing is ever lost.
+#[test]
+fn typing_around_rows_columns_and_sorts_in_a_table_loses_nothing() {
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_TABLE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    for seed_value in 0..seeds {
+        tables_converge(seed_value, false);
+    }
 }
 
 struct Rng(u64);

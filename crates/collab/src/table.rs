@@ -71,6 +71,9 @@ pub(crate) fn is_cell_root(name: &str) -> bool {
 pub(crate) struct CellShape {
     pub col: String,
     pub story: Story,
+    /// What the room holds for this cell differs from what was read (its span was cut short by a
+    /// neighbour, or the cell was made up to fill a hole), so the next write sets its entries.
+    pub dirty: bool,
 }
 
 pub(crate) struct RowShape {
@@ -120,6 +123,18 @@ fn same_cell(a: &Cell, b: &Cell) -> bool {
 
 fn same_row(a: &Row, b: &Row) -> bool {
     a.props == b.props && a.controls == b.controls && a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(|(x, y)| same_cell(x, y))
+}
+
+/// Rows whose text is the same whatever columns were added around it: a row that only gained or
+/// lost cells is still that row, so work typed in it by someone else is not thrown away.
+fn same_content(a: &Row, b: &Row) -> bool {
+    let full = |r: &Row| -> Vec<Vec<Arc<Block>>> { r.cells.iter().filter(|c| !is_empty_cell(c)).map(|c| c.blocks.clone()).collect() };
+    let (x, y) = (full(a), full(b));
+    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| same_blocks(p, q))
+}
+
+fn is_empty_cell(c: &Cell) -> bool {
+    c.blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.text.is_empty()))
 }
 
 pub(crate) fn same_table(a: &Table, b: &Table) -> bool {
@@ -192,7 +207,7 @@ impl<T> PartialEq for By<'_, T> {
 /// Matches the items of `new` to those of `old`: the same items by `eq` first (in order), then
 /// those between two matches by position. Returns the old index of each new item, if any, and the
 /// old items nothing matched.
-fn align<T>(old: &[&T], new: &[&T], eq: fn(&T, &T) -> bool) -> (Vec<Option<usize>>, Vec<usize>) {
+fn align<T>(old: &[&T], new: &[&T], eq: fn(&T, &T) -> bool, by_position: bool) -> (Vec<Option<usize>>, Vec<usize>) {
     let o: Vec<By<T>> = old.iter().map(|x| By(*x, eq)).collect();
     let n: Vec<By<T>> = new.iter().map(|x| By(*x, eq)).collect();
     let mut pairs = vec![None; new.len()];
@@ -200,7 +215,7 @@ fn align<T>(old: &[&T], new: &[&T], eq: fn(&T, &T) -> bool) -> (Vec<Option<usize
     let (mut i, mut j) = (0usize, 0usize);
     let (mut gap_old, mut gap_new): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     let flush = |pairs: &mut Vec<Option<usize>>, deleted: &mut Vec<usize>, gap_old: &mut Vec<usize>, gap_new: &mut Vec<usize>| {
-        let k = gap_old.len().min(gap_new.len());
+        let k = if by_position { gap_old.len().min(gap_new.len()) } else { 0 };
         for x in 0..k {
             pairs[gap_new[x]] = Some(gap_old[x]);
         }
@@ -357,18 +372,30 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
     };
     let old_rows: Vec<&Row> = old_t.map(|t| t.rows.iter().collect()).unwrap_or_default();
     let new_rows: Vec<&Row> = new.rows.iter().collect();
-
-    let (pairs, deleted) = if old_t.is_some() { align(&old_rows, &new_rows, same_row) } else { (vec![None; new_rows.len()], Vec::new()) };
+    let columns_changed = old_shape.cols.len() != new.cols();
+    let (pairs, deleted) = if old_t.is_some() { align(&old_rows, &new_rows, if columns_changed { same_content } else { same_row }, false) } else { (vec![None; new_rows.len()], Vec::new()) };
     let mut pairs = pairs;
     let mut moved_from: Vec<bool> = vec![false; old_rows.len()];
     if old_rows.len() <= 512 && new_rows.len() <= 512 {
-        for (j, p) in pairs.iter_mut().enumerate() {
-            if p.is_none()
-                && let Some(&o) = deleted.iter().find(|&&o| !moved_from[o] && same_row(old_rows[o], new_rows[j]))
-            {
+        for eq in [same_row as fn(&Row, &Row) -> bool, same_content] {
+            for (j, p) in pairs.iter_mut().enumerate() {
+                if p.is_none()
+                    && let Some(&o) = deleted.iter().find(|&&o| !moved_from[o] && eq(old_rows[o], new_rows[j]))
+                {
+                    *p = Some(o);
+                    moved_from[o] = true;
+                }
+            }
+        }
+    }
+    let mut spare = deleted.iter().copied().filter(|&o| !moved_from[o]).collect::<Vec<_>>().into_iter();
+    for p in pairs.iter_mut().filter(|p| p.is_none()) {
+        match spare.next() {
+            Some(o) => {
                 *p = Some(o);
                 moved_from[o] = true;
             }
+            None => break,
         }
     }
 
@@ -402,7 +429,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
             let nw: Vec<&Col> = new_cols.iter().collect();
             let (cp, _) = align(&oc, &nw, |a, b| {
                 a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(|(x, y)| x.is_none() == y.is_none() && x.zip(*y).is_none_or(|(x, y)| same_cell(x, y)))
-            });
+            }, true);
             cp.into_iter().map(|p| p.map(|o| old_shape.cols[o].clone()).unwrap_or_else(|| w.fresh_id())).collect()
         }
         None => (0..nc).map(|_| w.fresh_id()).collect(),
@@ -432,6 +459,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
             ent.set(w, &format!("r:{rid}"), &props_fields(&row.props, &row.controls))?;
         }
         let mut old_cells: HashMap<String, (usize, CellShape)> = HashMap::new();
+        let mut old_dirty: HashSet<String> = HashSet::new();
         let mut old_ends: HashMap<String, String> = HashMap::new();
         if let (Some(o), Some(rs)) = (old_idx, old_idx.and_then(|o| old_rows_shape[o].take())) {
             let ost = starts(old_rows[o]);
@@ -439,6 +467,9 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
                 let span = old_rows[o].cells[k].span();
                 let end = old_shape.cols.get(ost[k] + span - 1).cloned().unwrap_or_default();
                 old_ends.insert(cs.col.clone(), end);
+                if cs.dirty {
+                    old_dirty.insert(cs.col.clone());
+                }
                 old_cells.insert(cs.col.clone(), (k, cs));
             }
         }
@@ -454,7 +485,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
                 None => (Story::new(cell_root(id, &rid, &col)), None),
             };
             let was_end = old_ends.get(&col);
-            if old_cell.is_none_or(|o| o.props != cell.props || o.controls != cell.controls) || was_end != Some(&end) {
+            if old_cell.is_none_or(|o| o.props != cell.props || o.controls != cell.controls) || was_end != Some(&end) || old_dirty.contains(&col) {
                 let mut fields = props_fields(&cell.props, &cell.controls);
                 fields.insert(END.to_string(), Value::String(end).to_string());
                 ent.set(w, &owner, &fields)?;
@@ -468,7 +499,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
                     w.typed.insert(story.root.clone());
                 }
             }
-            cells.push(CellShape { col, story });
+            cells.push(CellShape { col, story, dirty: false });
         }
         for (_, (_, gone)) in old_cells {
             let text = d.get_text(gone.story.root.as_str());
@@ -520,18 +551,20 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
     let mut shape_rows = Vec::with_capacity(row_ids.len());
     for rid in &row_ids {
         let (row_props, row_controls) = from_fields::<RowProps>(owners.get(format!("r:{rid}").as_str()));
-        let mut found: Vec<(usize, &str, CellProps, ControlWrap)> = Vec::new();
+        let mut found: Vec<(usize, &str, CellProps, ControlWrap, bool)> = Vec::new();
         for (c, fields) in by_row.get(rid.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(&start), Some(end)) = (col_idx.get(c), fields.get(END).and_then(Value::as_str)) else { continue };
             let (mut cp, cc) = from_fields::<CellProps>(Some(fields));
+            let mut changed = false;
             if let Some(&e) = col_idx.get(end)
                 && e >= start
                 && e - start < 63
                 && e - start + 1 != cp.span.clamp(1, 63) as usize
             {
                 cp.span = (e - start + 1) as u32;
+                changed = true;
             }
-            found.push((start, c, cp, cc));
+            found.push((start, c, cp, cc, changed));
         }
         found.sort_by_key(|f| f.0);
         found.dedup_by_key(|f| f.0);
@@ -539,27 +572,30 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
         let mut shapes: Vec<CellShape> = Vec::with_capacity(found.len());
         let mut starts_of: Vec<usize> = Vec::new();
         let mut at = (row_props.grid_before as usize).min(63);
-        let push = |cells: &mut Vec<Cell>, shapes: &mut Vec<CellShape>, col: &str, props: CellProps, controls: ControlWrap| {
+        let push = |cells: &mut Vec<Cell>, shapes: &mut Vec<CellShape>, col: &str, props: CellProps, controls: ControlWrap, dirty: bool| {
             let root = cell_root(id, rid, col);
             let mut story = Story::new(root.clone());
             let blocks = story.read_all(&d.get_text(root.as_str()), look);
             cells.push(Cell { props, blocks, controls });
-            shapes.push(CellShape { col: col.to_string(), story });
+            shapes.push(CellShape { col: col.to_string(), story, dirty });
         };
-        for (start, c, cp, cc) in found {
+        for (start, c, cp, cc, changed) in found {
             if start < at
                 && let (Some(prev), Some(&ps)) = (cells.last_mut(), starts_of.last())
             {
                 prev.props.span = (start - ps).max(1) as u32;
+                if let Some(s) = shapes.last_mut() {
+                    s.dirty = true;
+                }
             }
             while at < start {
                 let col = &cols[at];
-                push(&mut cells, &mut shapes, col, CellProps { span: 1, ..CellProps::default() }, ControlWrap::default());
+                push(&mut cells, &mut shapes, col, CellProps { span: 1, ..CellProps::default() }, ControlWrap::default(), true);
                 starts_of.push(at);
                 at += 1;
             }
             let span = cp.span.clamp(1, 63) as usize;
-            push(&mut cells, &mut shapes, c, cp, cc);
+            push(&mut cells, &mut shapes, c, cp, cc, changed);
             starts_of.push(start);
             at = start + span;
         }
@@ -674,4 +710,42 @@ pub(crate) fn descend_hops<'a>(
 
 pub(crate) fn descend<'a>(stories: &'a mut BTreeMap<StoryRef, Story>, doc: &'a mut Document, path: &TablePath) -> Option<(&'a mut Story, &'a mut Blocks)> {
     descend_hops(stories, doc, path.story, &path.hops)
+}
+
+/// Whether the ids a table's shape holds are the room's rows and columns now. Returns what differs.
+pub(crate) fn check_shape(d: &LoroDoc, sh: &TableShape) -> Result<(), String> {
+    let rows = dedupe(list_ids(&d.get_movable_list(rows_root(&sh.id).as_str())));
+    let have: Vec<&String> = sh.rows.iter().map(|r| &r.id).collect();
+    if rows.iter().collect::<Vec<_>>() != have {
+        return Err(format!("table {} holds rows {have:?}, the room {rows:?}", sh.id));
+    }
+    let cols = dedupe(list_ids(&d.get_movable_list(cols_root(&sh.id).as_str())));
+    if cols != sh.cols {
+        return Err(format!("table {} holds columns {:?}, the room {cols:?}", sh.id, sh.cols));
+    }
+    for row in &sh.rows {
+        for cell in &row.cells {
+            let len = d.get_text(cell.story.root.as_str()).len_unicode();
+            if cell.story.len() != len {
+                return Err(format!("cell {} spans {} scalars, its text {len}", cell.story.root, cell.story.len()));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_story(d: &LoroDoc, story: &Story) -> Result<(), String> {
+    for i in &story.ids {
+        if let Ids::Table(sh) = i {
+            if !sh.rows.is_empty() || !sh.cols.is_empty() {
+                check_shape(d, sh)?;
+            }
+            for row in &sh.rows {
+                for cell in &row.cells {
+                    check_story(d, &cell.story)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }

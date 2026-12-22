@@ -462,3 +462,25 @@ fn a_story_longer_than_the_limit_is_refused_not_read() {
     assert_eq!(b.r.apply(&mut doc, &mut []).unwrap_err(), wordcraft_collab::Error::TooBig);
     assert_eq!(text(&b.doc), ["short"]);
 }
+
+fn table_of(p: &mut Peer, at: usize) -> &mut Table {
+    let Block::Table(t) = Arc::make_mut(&mut p.doc.body[at]) else { panic!("a table") };
+    t
+}
+
+#[test]
+fn a_merged_cell_split_again_is_written_as_the_model_has_it() {
+    let mut doc = Document::from_text("before\nafter");
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(2, 3, 400.0))).unwrap();
+    let mut a = Peer::seed(doc);
+    a.edit(|d| {
+        let Block::Table(t) = Arc::make_mut(&mut d.body[1]) else { panic!("a table") };
+        t.merge_right(1, 0, 2);
+    });
+    a.edit(|d| {
+        let Block::Table(t) = Arc::make_mut(&mut d.body[1]) else { panic!("a table") };
+        t.split_cell_grid(1, 0, 2, 1);
+    });
+    let spans: Vec<usize> = table_of(&mut a, 1).rows[1].cells.iter().map(|c| c.span()).collect();
+    eprintln!("spans after split: {spans:?}");
+}
