@@ -181,6 +181,8 @@ pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
 pub(crate) trait Lookup {
     fn table(&self, id: &str) -> Option<(Table, TableShape)>;
     fn object(&self, id: &str) -> Option<InlineObject>;
+    /// Cell texts whose table a read just took out of the model.
+    fn gone(&self, _roots: Vec<String>) {}
 }
 
 /// The table or inline objects a block holds, by their ids in the room.

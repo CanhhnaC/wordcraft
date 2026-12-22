@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wordcraft_collab::loro::LoroValue;
+use wordcraft_collab::{Notice, loro::LoroValue};
 use wordcraft_doc::{Block, CharProps, Document, Path, Pos, StoryRef, Table};
 
 use super::sync::{Peer, exchange};
@@ -290,4 +290,86 @@ fn typing_survives_rows_columns_and_moves_made_at_once() {
             assert!(all.contains(w.as_str()), "seed {seed}: {w} typed and gone: {all}\nhidden: {:?}", peers[0].r.hidden_cell_text());
         }
     }
+}
+
+fn lost(p: &Peer) -> bool {
+    p.notices.iter().any(|n| matches!(n, Notice::TableLoss))
+}
+
+#[test]
+fn a_row_deleted_while_someone_types_in_it_goes_and_the_typist_is_told() {
+    for deleter_first in [false, true] {
+        let mut a = seeded(3, 2);
+        for r in 0..3 {
+            a.edit(|d| type_in(d, r, 1, &format!("row{r}")));
+        }
+        let mut b = Peer::join(&a);
+        a.edit(|d| {
+            table_at(d, 1).rows.remove(1);
+        });
+        b.edit(|d| type_in(d, 1, 0, "TYPED"));
+        if deleter_first {
+            let bytes = a.take();
+            b.receive(&bytes);
+            let bytes = b.take();
+            a.receive(&bytes);
+        } else {
+            let bytes = b.take();
+            a.receive(&bytes);
+            let bytes = a.take();
+            b.receive(&bytes);
+        }
+        assert!(a.doc.same_content(&b.doc), "deleter_first={deleter_first}: converge");
+        assert_eq!(grid(&a.doc).len(), 4, "the row is gone");
+        assert!(!grid(&a.doc).join("|").contains("TYPED"));
+        assert!(lost(&b), "deleter_first={deleter_first}: the typist is told");
+        assert!(!lost(&a), "deleter_first={deleter_first}: the one who deleted knew");
+    }
+}
+
+#[test]
+fn a_table_deleted_while_someone_types_in_it_goes_and_the_typist_is_told() {
+    for deleter_first in [false, true] {
+        let mut a = seeded(2, 2);
+        let mut b = Peer::join(&a);
+        a.edit(|d| {
+            d.body.remove(1);
+        });
+        b.edit(|d| type_in(d, 0, 1, "TYPED"));
+        let (x, y) = if deleter_first { (a.take(), b.take()) } else { (b.take(), a.take()) };
+        if deleter_first {
+            b.receive(&x);
+            a.receive(&y);
+        } else {
+            a.receive(&x);
+            b.receive(&y);
+        }
+        assert!(a.doc.same_content(&b.doc), "deleter_first={deleter_first}: converge");
+        assert!(!a.doc.body.iter().any(|b| matches!(&**b, Block::Table(_))));
+        assert!(lost(&b), "deleter_first={deleter_first}: the typist is told");
+    }
+}
+
+#[test]
+fn undoing_a_row_someone_typed_in_takes_the_row_and_tells_the_typist() {
+    let mut a = seeded(2, 2);
+    for r in 0..2 {
+        a.edit(|d| type_in(d, r, 1, &format!("row{r}")));
+    }
+    let mut b = Peer::join(&a);
+    a.edit(|d| table_at(d, 1).insert_row(2, 1));
+    let bytes = a.take();
+    b.receive(&bytes);
+    b.edit(|d| type_in(d, 2, 0, "TYPED"));
+    let bytes = b.take();
+    a.receive(&bytes);
+    assert!(grid(&a.doc).join("|").contains("TYPED"));
+    let step = a.step;
+    a.r.undo(&mut a.doc, step, &mut []).unwrap();
+    a.r.check(&a.doc).unwrap();
+    let bytes = a.take();
+    b.receive(&bytes);
+    assert!(a.doc.same_content(&b.doc), "converge");
+    assert_eq!(grid(&b.doc).len(), 4);
+    assert!(lost(&b), "the typist is told");
 }

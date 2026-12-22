@@ -20,6 +20,34 @@ use crate::flat::{self, Attrs, Ids, Lookup, Tok};
 use crate::schema::{K_OBJECT, K_TABLE};
 use crate::table::{self, TableShape};
 
+/// Tells `look` which cell texts the tables in `old` held that no table in `now` holds.
+fn note_gone(old: &[Ids], now: &[Ids], look: &dyn Lookup) {
+    if !old.iter().any(|i| matches!(i, Ids::Table(_))) {
+        return;
+    }
+    let mut kept = Vec::new();
+    collect(now, &mut kept);
+    let mut was = Vec::new();
+    collect(old, &mut was);
+    was.retain(|r| !kept.contains(r));
+    if !was.is_empty() {
+        look.gone(was);
+    }
+}
+
+fn collect(ids: &[Ids], out: &mut Vec<String>) {
+    for i in ids {
+        if let Ids::Table(sh) = i {
+            for row in &sh.rows {
+                for cell in &row.cells {
+                    out.push(cell.story.root.clone());
+                    cell.story.collect_roots(out);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Story {
     pub root: String,
     /// Scalars per block, as in the text at the last sync.
@@ -215,7 +243,8 @@ impl Story {
     pub(crate) fn read_all(&mut self, text: &LoroText, look: &dyn Lookup) -> Blocks {
         let parsed = flat::parse(&text.to_delta(), look, true);
         self.spans = parsed.lens;
-        self.ids = parsed.ids;
+        let old = std::mem::replace(&mut self.ids, parsed.ids);
+        note_gone(&old, &self.ids, look);
         parsed.blocks
     }
 
@@ -284,7 +313,8 @@ impl Story {
             }
             blocks.splice(first..last, fresh);
             self.spans.splice(first..last, parsed.lens);
-            self.ids.splice(first..last, parsed.ids);
+            let old: Vec<Ids> = self.ids.splice(first..last, parsed.ids).collect();
+            note_gone(&old, &self.ids, look);
         }
         Ok(())
     }

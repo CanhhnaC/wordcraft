@@ -260,15 +260,21 @@ struct Maps<'a> {
     depth: StdCell<usize>,
     /// Tables read whole while this was in use.
     fresh: RefCell<HashSet<String>>,
+    /// Cell texts of tables taken out of the model while this was in use.
+    gone: RefCell<Vec<String>>,
 }
 
 impl<'a> Maps<'a> {
     fn new(doc: &'a LoroDoc) -> Maps<'a> {
-        Maps { doc, depth: StdCell::new(0), fresh: RefCell::new(HashSet::new()) }
+        Maps { doc, depth: StdCell::new(0), fresh: RefCell::new(HashSet::new()), gone: RefCell::new(Vec::new()) }
     }
 }
 
 impl Lookup for Maps<'_> {
+    fn gone(&self, roots: Vec<String>) {
+        self.gone.borrow_mut().extend(roots);
+    }
+
     fn table(&self, id: &str) -> Option<(Table, TableShape)> {
         let depth = self.depth.get();
         if depth >= table::MAX_DEPTH {
@@ -683,6 +689,10 @@ impl Replica {
         let cells: BTreeMap<String, Changes> = texts.extract_if(.., |root, _| table::is_cell_root(root)).collect();
         self.read_texts(&d, &look, doc, &texts, &reloaded)?;
         self.read_tables(&d, &look, doc, &inbox.tables, &cells, notices)?;
+        let gone = look.gone.take();
+        if !notices.contains(&Notice::TableLoss) && gone.iter().any(|r| self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0) {
+            notices.push(Notice::TableLoss);
+        }
         if let Some(keys) = inbox.maps.remove(OBJECTS) {
             self.read_held(&d, &look, doc, keys, notices)?;
         }
