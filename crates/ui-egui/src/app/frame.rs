@@ -316,7 +316,10 @@ pub(crate) fn room_message_text(m: &wordcraft_engine::RoomMessage) -> String {
     use wordcraft_engine::{RoomMessage, StopReason};
     match m {
         RoomMessage::Dropped(Notice::Table) => {
-            tl!("Someone else changed this table at the same time; only one of the changes to it was kept.").to_owned()
+            tl!("Someone else changed the same setting of this table, a row or a cell at the same time; only one change was kept.").to_owned()
+        }
+        RoomMessage::Dropped(Notice::TableLoss) => {
+            tl!("Someone removed a row, column, cell or table you had typed in; their removal was kept. Their Undo brings your text back.").to_owned()
         }
         RoomMessage::Dropped(Notice::Object) => {
             tl!("Someone else changed the same picture or object at the same time; only one change was kept.").to_owned()
@@ -331,6 +334,10 @@ pub(crate) fn room_message_text(m: &wordcraft_engine::RoomMessage) -> String {
         RoomMessage::MediaMissing => tl!("Some pictures or files in this document have not arrived yet; they appear once they do.").to_owned(),
         RoomMessage::Stopped(StopReason::NewerSchema(v)) => i18n::fmt(
             tl!("Co-editing stopped: the room was written by a newer WordCraft (schema {version}). Your copy is kept as it was."),
+            &[("version", &v.to_string())],
+        ),
+        RoomMessage::Stopped(StopReason::OlderSchema(v)) => i18n::fmt(
+            tl!("Co-editing stopped: the room was written by an older WordCraft (schema {version}). Your copy is kept as it was."),
             &[("version", &v.to_string())],
         ),
         RoomMessage::Stopped(StopReason::Internal(why)) => {
@@ -350,9 +357,10 @@ mod room_message_tests {
     #[test]
     fn every_room_message_reads_as_the_engines_english() {
         let mut all: Vec<RoomMessage> =
-            [Notice::Table, Notice::Object, Notice::Part, Notice::Document, Notice::Media].map(RoomMessage::Dropped).to_vec();
+            [Notice::Table, Notice::TableLoss, Notice::Object, Notice::Part, Notice::Document, Notice::Media].map(RoomMessage::Dropped).to_vec();
         all.push(RoomMessage::MediaMissing);
         all.push(RoomMessage::Stopped(StopReason::NewerSchema(7)));
+        all.push(RoomMessage::Stopped(StopReason::OlderSchema(1)));
         all.push(RoomMessage::Stopped(StopReason::Internal("it broke".into())));
         for m in all {
             let shown = room_message_text(&m).replace(['\u{2068}', '\u{2069}'], "");

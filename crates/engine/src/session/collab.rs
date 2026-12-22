@@ -40,6 +40,8 @@ const MEDIA_MISSING: &str = "Some pictures or files in this document have not ar
 pub enum StopReason {
     /// The room was written by a newer WordCraft whose schema this one can't read.
     NewerSchema(i64),
+    /// The room was written by an older WordCraft whose layout this one no longer reads.
+    OlderSchema(i64),
     /// The room refused a change or something inside co-editing failed; the text is for support.
     Internal(String),
 }
@@ -63,6 +65,9 @@ impl RoomMessage {
             RoomMessage::MediaMissing => MEDIA_MISSING.to_string(),
             RoomMessage::Stopped(StopReason::NewerSchema(v)) => {
                 format!("Co-editing stopped: the room was written by a newer WordCraft (schema {v}). Your copy is kept as it was.")
+            }
+            RoomMessage::Stopped(StopReason::OlderSchema(v)) => {
+                format!("Co-editing stopped: the room was written by an older WordCraft (schema {v}). Your copy is kept as it was.")
             }
             RoomMessage::Stopped(StopReason::Internal(why)) => format!("Co-editing stopped: {why}. Your copy is kept as it was."),
         }
@@ -456,12 +461,13 @@ impl Session {
         let why = e.to_string();
         if let Some(c) = self.collab.rooms.get_mut(i) {
             c.stopped = Some(why.clone());
-            if matches!(e, Error::Schema(_)) {
+            if matches!(e, Error::Schema(_) | Error::OlderSchema(_)) {
                 c.read_only = true;
             }
         }
         let reason = match e {
             Error::Schema(v) => StopReason::NewerSchema(*v),
+            Error::OlderSchema(v) => StopReason::OlderSchema(*v),
             _ => StopReason::Internal(why),
         };
         self.collab.messages.push(RoomMessage::Stopped(reason));
