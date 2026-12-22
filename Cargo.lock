@@ -9641,7 +9641,12 @@ name = "wordcraft-collab"
 version = "0.21.0"
 dependencies = [
  "loro",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "wordcraft-doc",
+ "wordcraft-docx",
 ]
 
 [[package]]
@@ -9723,6 +9728,7 @@ dependencies = [
  "thiserror 2.0.21",
  "winapi-util",
  "winsafe",
+ "wordcraft-collab",
  "wordcraft-doc",
  "wordcraft-docbin",
  "wordcraft-docx",
@@ -9927,7 +9933,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
- "wordcraft-collab",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",

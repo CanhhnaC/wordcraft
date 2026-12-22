@@ -44,10 +44,8 @@ pub fn start() {
         // in instead: it runs WordCraft in its own document and talks over DOM `CustomEvent`s
         // on the canvas (`host`). The host guards leaving the page, so this one doesn't.
         let bridge = crate::host::Bridge::detect(&canvas);
-        if bridge.is_some() {
-            crate::collab::listen(&canvas);
-        }
         let app_bridge = bridge.clone();
+        let collab_canvas = canvas.clone();
         let dirty = Rc::new(Cell::new(false));
         let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
@@ -131,6 +129,7 @@ pub fn start() {
                         bridge.connect(&mut services, sender.clone());
                     }
                     let requests = crate::api::install(ctx.clone());
+                    let collab = app_bridge.as_ref().map(|_| crate::collab::Collab::listen(&collab_canvas, waker(&ctx)));
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;
@@ -156,7 +155,7 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, collab }))
                 }),
             )
             .await;
@@ -206,6 +205,8 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    /// A hosting page's co-editing of the open document.
+    collab: Option<crate::collab::Collab>,
 }
 
 impl eframe::App for WebShell {
@@ -217,7 +218,13 @@ impl eframe::App for WebShell {
         for msg in msgs {
             self.app.status(msg);
         }
+        if let Some(c) = &self.collab {
+            c.before(&mut self.app);
+        }
         self.app.logic(ctx);
+        if let Some(c) = &self.collab {
+            c.after(&mut self.app);
+        }
         if let Some(author) = &self.author {
             author.keep_own_author(&self.settings);
         }

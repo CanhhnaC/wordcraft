@@ -50,6 +50,7 @@ impl Session {
         self.dirty = false;
         self.made_rev = self.rev;
         self.relayout();
+        self.collab_replaced(replaced);
     }
 
     /// A snapshot to put back with [`Session::restore`], for a caller that runs a command and
@@ -153,6 +154,7 @@ impl Session {
             others: _,
             order: _,
             untitled_count: _,
+            collab,
             ime_body_epoch,
             // The IME revision and its caret token are process-global evidence, not document
             // state: a rollback must not reuse a revision.
@@ -218,6 +220,7 @@ impl Session {
             dirty: *dirty,
             ime_body_epoch: *ime_body_epoch,
             find: find.clone(),
+            hold: collab.hold(),
         }
     }
 
@@ -243,6 +246,7 @@ impl Session {
             dirty,
             ime_body_epoch,
             find,
+            hold,
         } = snap;
         let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
         if gone > 0 {
@@ -273,6 +277,8 @@ impl Session {
         self.join_anchor = join_anchor;
         self.touch();
         self.dirty = dirty;
+        drop(hold);
+        self.collab_sync();
     }
 
     /// Make the selection valid for the current document.

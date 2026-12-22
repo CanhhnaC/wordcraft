@@ -30,6 +30,36 @@ impl WordApp {
         self.post_status(s.into(), STATUS_MS, Tone::Neutral);
     }
 
+    /// Starts a co-editing room from the open document (`Session::collab_seed`) and shows it.
+    pub fn collab_seed(&mut self, link: wordcraft_engine::CollabLink) -> Result<(), String> {
+        self.session.collab_seed(link)?;
+        self.ui.backstage = false;
+        Ok(())
+    }
+
+    /// Opens the document a co-editing room holds (`Session::collab_join`) and shows it.
+    pub fn collab_join(&mut self, link: wordcraft_engine::CollabLink) -> Result<(), String> {
+        self.session.collab_join(link)?;
+        self.ui.backstage = false;
+        Ok(())
+    }
+
+    /// Applies what the open document's co-editing room sent, unless an input method is composing
+    /// (its text would move under the composition), and says what people should be told.
+    pub fn collab_tick(&mut self, ctx: &egui::Context) {
+        if !self.session.collab_active() || !self.canvas.ime_preedit.is_empty() {
+            return;
+        }
+        let rev = self.session.rev();
+        self.session.collab_sync();
+        for m in self.session.collab_take_messages() {
+            self.post_status(i18n::t(&m).to_owned(), STATUS_LONG_MS, Tone::Bad);
+        }
+        if self.session.rev() != rev {
+            ctx.request_repaint();
+        }
+    }
+
     /// A status message that stays [`STATUS_LONG_MS`] instead of the usual six seconds.
     pub fn status_long(&mut self, s: impl Into<String>) {
         self.post_status(s.into(), STATUS_LONG_MS, Tone::Neutral);

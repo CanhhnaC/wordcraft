@@ -28,7 +28,9 @@ impl Session {
         if label == "Typing" && self.typing_open {
             return false;
         }
+        self.collab_boundary(None);
         self.typing_open = label == "Typing";
+        let step = self.collab.next_step();
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc: self.doc.clone(),
@@ -40,6 +42,7 @@ impl Session {
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
+            step,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -81,6 +84,8 @@ impl Session {
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {
+        self.collab_boundary(Some(&doc));
+        let step = self.collab.next_step();
         if let Some(prev) = self.history.last_mut() {
             let u = Arc::make_mut(prev);
             if u.edit_before.is_some() {
@@ -98,6 +103,7 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
+            step,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -292,11 +298,25 @@ impl Session {
         if let Some(c) = self.autocap.take().filter(|c| c.depth == steps) {
             c.add_exceptions(&mut self.prefs.autocorrect);
         }
+        if let Some(done) = self.collab_undo() {
+            return done;
+        }
+        self.swap_undo(None)
+    }
+
+    /// Takes the newest undo step off the history and puts the session back as it was before it.
+    /// With `kept` (co-editing), the room has already put the document back: `kept` is the
+    /// document the step led to, which Redo's step keeps.
+    pub(super) fn swap_undo(&mut self, kept: Option<Document>) -> bool {
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
+        let doc = match kept {
+            Some(d) => d,
+            None => std::mem::replace(&mut self.doc, u.doc),
+        };
         let cur = Undo {
             label: u.label.clone(),
-            doc: std::mem::replace(&mut self.doc, u.doc),
+            doc,
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
@@ -305,6 +325,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            step: u.step,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -329,11 +350,23 @@ impl Session {
     /// refreshing equation editing and touching layout.
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
+        if let Some(done) = self.collab_redo() {
+            return done;
+        }
+        self.swap_redo(None)
+    }
+
+    /// Puts the newest undone step back, as [`Session::swap_undo`] takes one off.
+    pub(super) fn swap_redo(&mut self, kept: Option<Document>) -> bool {
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
         let bounds = self.find.results_selection.clone();
+        let doc = match kept {
+            Some(d) => d,
+            None => std::mem::replace(&mut self.doc, u.doc),
+        };
         let cur = Undo {
             label: u.label.clone(),
-            doc: std::mem::replace(&mut self.doc, u.doc),
+            doc,
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
@@ -342,6 +375,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            step: u.step,
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();

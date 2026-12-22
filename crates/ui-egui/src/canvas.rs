@@ -49,6 +49,7 @@ mod navigation;
 mod pages;
 mod reading;
 mod reading_metrics;
+mod remote_carets;
 mod revision_tip;
 pub(crate) mod rulers;
 mod source;
@@ -963,6 +964,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::table_mouse::show(app, ui, layout, body);
             crate::table_resize::show(app, ui, layout, body);
             crate::ink::show(app, ui, layout, body);
+            remote_carets::show(app, ui, layout, body);
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;

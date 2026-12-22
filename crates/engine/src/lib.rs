@@ -39,9 +39,10 @@ pub use io::Password;
 pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;
 pub use session::{
-    CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,
-    ViewState, WindowView, next_math_session, set_system_locale,
+    COLLAB_READ_ONLY, Caret, CellRange, CollabLink, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Participant, Prefs,
+    RemoteCaret, Selection, Session, StylesPaneDock, UNDO_LIST_MAX, ViewState, WindowView, next_math_session, set_system_locale,
 };
+pub use wordcraft_collab as collab;
 /// The outcome a command reports for IME receipt classification.
 ///
 /// A command that can be called by an input method must classify its committed effects. Only a

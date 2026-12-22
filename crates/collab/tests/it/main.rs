@@ -1,6 +1,11 @@
 //! The Loro behaviour WordCraft's co-editing layer is built on: a document crosses replicas as
 //! bytes, and which text offsets are UTF-8 bytes (the model's unit) and which are not.
 
+mod converge;
+mod hostile;
+mod roundtrip;
+mod sync;
+
 use std::sync::{Arc, Mutex};
 
 use wordcraft_collab::loro::cursor::{PosType, Side};

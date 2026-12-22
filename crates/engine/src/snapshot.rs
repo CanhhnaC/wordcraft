@@ -40,6 +40,9 @@ pub struct EditSnapshot {
     /// Find/Navigation results and scope then, so a rolled-back transaction does not leave
     /// cleared or shifted results behind.
     pub(super) find: FindState,
+    /// While a snapshot is alive, nothing from a co-editing room is applied: restoring it would
+    /// take that back too.
+    pub(super) hold: Arc<()>,
 }
 
 /// Undo steps that the commands run between [`Session::edit_snapshot`] and [`Session::restore`]

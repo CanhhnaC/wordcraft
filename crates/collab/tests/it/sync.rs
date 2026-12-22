@@ -1,0 +1,324 @@
+//! Replicas editing one document at once through the model's own edit functions: every flush and
+//! every apply keeps the model equal to the room (the main check), and the peers converge.
+
+use std::sync::Arc;
+
+use wordcraft_collab::{Link, Notice, Replica};
+use wordcraft_doc::{Block, CharProps, Document, Part, PartKind, Path, Pos, StoryRef, Table};
+
+pub struct Peer {
+    pub r: Replica,
+    pub doc: Document,
+    pub step: i64,
+    pub notices: Vec<Notice>,
+}
+
+impl Peer {
+    pub fn seed(doc: Document) -> Peer {
+        let mut r = Replica::new(Link::new());
+        r.seed(&doc).unwrap();
+        r.check(&doc).unwrap();
+        Peer { r, doc, step: 0, notices: Vec::new() }
+    }
+
+    pub fn join(from: &Peer) -> Peer {
+        let link = Link::new();
+        link.receive(&from.r.link().snapshot().unwrap());
+        let (r, doc) = Replica::join(link).unwrap();
+        r.check(&doc).unwrap();
+        Peer { r, doc, step: 0, notices: Vec::new() }
+    }
+
+    pub fn edit(&mut self, f: impl FnOnce(&mut Document)) {
+        f(&mut self.doc);
+        self.step += 1;
+        self.r.flush(&self.doc, self.step).unwrap();
+        self.r.check(&self.doc).unwrap();
+    }
+
+    pub fn take(&mut self) -> Vec<u8> {
+        self.r.link().take_local().unwrap_or_default()
+    }
+
+    pub fn receive(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.r.link().receive(bytes);
+        let s = self.r.apply(&mut self.doc, &mut []).unwrap();
+        self.notices.extend(s.notices);
+        self.r.check(&self.doc).unwrap();
+    }
+}
+
+/// Sends what each has not sent yet to the other.
+pub fn exchange(a: &mut Peer, b: &mut Peer) {
+    let from_a = a.take();
+    let from_b = b.take();
+    b.receive(&from_a);
+    a.receive(&from_b);
+}
+
+pub fn text(doc: &Document) -> Vec<String> {
+    doc.body
+        .iter()
+        .map(|b| match &**b {
+            Block::Para(p) => p.text.clone(),
+            Block::Table(_) => "<table>".to_string(),
+        })
+        .collect()
+}
+
+fn at(block: usize, off: usize) -> Pos {
+    Pos::body(block, off)
+}
+
+fn plain() -> CharProps {
+    CharProps::default()
+}
+
+#[test]
+fn typing_reaches_the_other_peer() {
+    let mut a = Peer::seed(Document::from_text("Hello world\nSecond line"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.insert_text(&at(0, 5), ",", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert_eq!(text(&b.doc), ["Hello, world", "Second line"]);
+    assert!(a.doc.same_content(&b.doc));
+}
+
+#[test]
+fn splitting_a_paragraph_while_another_peer_types_loses_no_character() {
+    let mut a = Peer::seed(Document::from_text("Hello world"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.split_paragraph(&at(0, 5)).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(0, 11), "!!!", &plain()).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(0, 0), "X", &plain()).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(0, 6), "_", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc), "{:?} vs {:?}", text(&a.doc), text(&b.doc));
+    // "_" went in where the break did; which comes first is Loro's order for the two peers.
+    let paras = text(&a.doc);
+    assert_eq!(paras.len(), 2);
+    assert_eq!(paras.concat(), "XHello_ world!!!");
+    assert!(paras[0].starts_with("XHello") && paras[1].ends_with(" world!!!"));
+}
+
+#[test]
+fn joining_two_paragraphs_while_another_peer_types_in_the_second() {
+    let mut a = Peer::seed(Document::from_text("one\ntwo\nthree"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.delete_range(&at(0, 3), &at(1, 0)).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(1, 3), "!", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert_eq!(text(&a.doc), ["onetwo!", "three"]);
+}
+
+#[test]
+fn formatting_and_typing_in_the_same_words_both_land() {
+    let mut a = Peer::seed(Document::from_text("make this bold"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.format_range(&at(0, 5), &at(0, 9), &|c: &mut CharProps| c.bold = Some(true)).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(0, 7), "IS", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    let Block::Para(p) = &*a.doc.body[0] else { panic!() };
+    assert_eq!(p.text, "make thISis bold");
+    let bold: String = p
+        .runs
+        .iter()
+        .scan(0usize, |at, r| {
+            let s = *at;
+            *at += r.len;
+            Some((s, r))
+        })
+        .filter(|(_, r)| r.props.bold == Some(true))
+        .map(|(s, r)| p.text[s..s + r.len].to_string())
+        .collect();
+    assert!(bold.contains("th") && bold.contains("is"), "bold: {bold:?}");
+}
+
+#[test]
+fn deleting_a_paragraph_while_another_peer_types_in_it_keeps_the_typing() {
+    let mut a = Peer::seed(Document::from_text("keep\ngone\nafter"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.remove_block(StoryRef::Body, &Path::top(1)).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(1, 2), "TYPED", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert!(text(&a.doc).concat().contains("TYPED"), "{:?}", text(&a.doc));
+}
+
+#[test]
+fn a_table_edited_by_two_peers_at_once_keeps_one_edit_and_says_so() {
+    let mut doc = Document::from_text("before\nafter");
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(2, 2, 400.0))).unwrap();
+    let mut a = Peer::seed(doc);
+    let mut b = Peer::join(&a);
+    let cell = |t: usize| Pos::new(StoryRef::Body, Path(vec![1, 0, t as u32, 0]), 0);
+    a.edit(|d| {
+        d.insert_text(&cell(0), "from a", &plain()).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&cell(1), "from b", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert!(a.notices.contains(&Notice::Table) || b.notices.contains(&Notice::Table));
+    assert_eq!(text(&a.doc), ["before", "<table>", "after"]);
+}
+
+#[test]
+fn text_typed_around_a_table_by_another_peer_arrives() {
+    let mut doc = Document::from_text("before\nafter");
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 1, 200.0))).unwrap();
+    let mut a = Peer::seed(doc);
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.insert_text(&at(0, 6), " A", &plain()).unwrap();
+    });
+    b.edit(|d| {
+        d.insert_text(&at(2, 0), "B ", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert_eq!(text(&a.doc), ["before A", "<table>", "B after"]);
+}
+
+#[test]
+fn two_notes_made_at_once_with_one_number_keep_one_and_say_so() {
+    let mut a = Peer::seed(Document::from_text("body"));
+    let mut b = Peer::join(&a);
+    let note = |s: &str| Part { kind: PartKind::Footnote, blocks: Document::from_text(s).body, ..Part::default() };
+    a.edit(|d| {
+        d.parts.insert(1, note("note from a"));
+    });
+    b.edit(|d| {
+        d.parts.insert(1, note("note from b"));
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert_eq!(a.doc.parts.len(), 1);
+    assert!(a.notices.contains(&Notice::Part) || b.notices.contains(&Notice::Part));
+    a.edit(|d| {
+        d.insert_text(&Pos::new(StoryRef::Part(1), Path::top(0), 0), "edited ", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+}
+
+#[test]
+fn styles_and_settings_changed_on_different_entries_both_land() {
+    let mut a = Peer::seed(Document::from_text("body"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        let s = Arc::make_mut(&mut d.styles);
+        s.default_chr.size = Some(15.0);
+    });
+    b.edit(|d| {
+        d.settings.even_odd_headers = !d.settings.even_odd_headers;
+    });
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert_eq!(a.doc.styles.default_chr.size, Some(15.0));
+    assert!(a.notices.is_empty() && b.notices.is_empty());
+}
+
+#[test]
+fn a_picture_arrives_with_its_content() {
+    let mut a = Peer::seed(Document::from_text("body"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.add_media(vec![1, 2, 3, 4], "png");
+    });
+    let bytes = a.take();
+    b.receive(&bytes);
+    assert!(b.doc.media.is_empty());
+    assert_eq!(b.r.wanted().len(), 1);
+    for (_, blob) in a.r.take_uploads() {
+        b.r.add_blob(blob.to_vec());
+    }
+    let mut doc = b.doc.clone();
+    b.r.apply(&mut doc, &mut []).unwrap();
+    b.doc = doc;
+    b.r.check(&b.doc).unwrap();
+    assert!(a.doc.same_content(&b.doc));
+}
+
+#[test]
+fn positions_follow_the_text_around_them() {
+    let mut a = Peer::seed(Document::from_text("Hello world\nnext"));
+    let mut b = Peer::join(&a);
+    a.edit(|d| {
+        d.insert_text(&at(0, 0), ">> ", &plain()).unwrap();
+    });
+    a.edit(|d| {
+        d.split_paragraph(&at(0, 8)).unwrap();
+    });
+    let bytes = a.take();
+    b.r.link().receive(&bytes);
+    let mut positions = [at(0, 6), at(0, 11), at(1, 2)];
+    b.r.apply(&mut b.doc, &mut positions).unwrap();
+    assert_eq!(text(&b.doc), [">> Hello", " world", "next"]);
+    assert_eq!(positions, [at(1, 1), at(1, 6), at(2, 2)]);
+}
+
+#[test]
+fn a_caret_crosses_as_presence() {
+    let mut a = Peer::seed(Document::from_text("Hello world\nnext"));
+    let mut b = Peer::join(&a);
+    let bytes = a.r.presence(&at(1, 2), &at(0, 3));
+    let caret = b.r.caret(&bytes).unwrap();
+    assert_eq!((caret.head, caret.anchor), (at(1, 2), at(0, 3)));
+    b.edit(|d| {
+        d.insert_text(&at(0, 0), "123", &plain()).unwrap();
+    });
+    exchange(&mut a, &mut b);
+    let caret = b.r.caret(&bytes).unwrap();
+    assert_eq!(caret.anchor, at(0, 6));
+    assert!(b.r.caret(&[1, 2, 3]).is_none());
+}
+
+#[test]
+fn a_seed_lands_after_the_empty_room_already_arrived() {
+    let link = Link::new();
+    link.receive(&Link::new().snapshot().unwrap());
+    let mut r = Replica::new(link);
+    let doc = Document::from_text("Hello world");
+    r.seed(&doc).unwrap();
+    r.check(&doc).unwrap();
+    let joined = Peer::join(&Peer { r, doc, step: 0, notices: Vec::new() });
+    assert_eq!(text(&joined.doc), ["Hello world"]);
+}
+
+#[test]
+fn a_room_that_already_holds_a_document_refuses_another_seed() {
+    let a = Peer::seed(Document::from_text("Hello world"));
+    let link = Link::new();
+    link.receive(&a.r.link().snapshot().unwrap());
+    let mut r = Replica::new(link);
+    assert!(matches!(r.seed(&Document::from_text("Other")), Err(wordcraft_collab::Error::NotEmpty)));
+}
