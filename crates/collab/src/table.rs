@@ -726,13 +726,15 @@ impl<'a> Places<'a> {
     fn walk(&mut self, top: StoryRef, story: &Story, hops: &mut Vec<(usize, usize, usize)>) {
         for (b, ids) in story.ids.iter().enumerate() {
             let Ids::Table(sh) = ids else { continue };
-            if self.tables.contains(sh.id.as_str()) {
+            // A wanted cell's table is among the wanted tables, so no other table's cells are.
+            let wanted = self.tables.contains(sh.id.as_str());
+            if wanted {
                 self.at_table.entry(sh.id.clone()).or_insert_with(|| TablePath { story: top, hops: hops.clone(), block: b });
             }
             for (r, row) in sh.rows.iter().enumerate() {
                 for (c, cell) in row.cells.iter().enumerate() {
                     hops.push((b, r, c));
-                    if self.cells.contains(cell.story.root.as_str()) {
+                    if wanted && self.cells.contains(cell.story.root.as_str()) {
                         self.at_cell.insert(cell.story.root.clone(), (top, hops.clone()));
                     }
                     self.walk(top, &cell.story, hops);
