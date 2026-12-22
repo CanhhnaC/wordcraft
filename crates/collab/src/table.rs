@@ -61,8 +61,7 @@ pub(crate) fn cell_root(t: &str, r: &str, c: &str) -> String {
 /// other form (a peer can write what it likes) is not read.
 pub(crate) fn valid_id(id: &str) -> bool {
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-    id.split_once('.')
-        .is_some_and(|(peer, n)| !peer.is_empty() && peer.bytes().all(hex) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    id.split_once('.').is_some_and(|(peer, n)| !peer.is_empty() && peer.bytes().all(hex) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The table a root container belongs to, by its name.

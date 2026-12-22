@@ -670,7 +670,16 @@ impl Replica {
         let mut wrote = false;
 
         let body = self.stories.entry(StoryRef::Body).or_insert_with(|| Story::new(BODY.to_string()));
-        let mut w = Writer { doc: d, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id, typed: &mut self.typed, stale: &mut self.stale, depth: 0 };
+        let mut w = Writer {
+            doc: d,
+            objects: &objects,
+            known: &mut self.known,
+            peer,
+            next_id: &mut self.next_id,
+            typed: &mut self.typed,
+            stale: &mut self.stale,
+            depth: 0,
+        };
         wrote |= body.write(&d.get_text(BODY), &old.body, &new.body, caret.filter(|p| p.story == StoryRef::Body), &mut w)?;
 
         let parts = d.get_map(PARTS);
@@ -689,8 +698,16 @@ impl Replica {
             }
             let none: Blocks = Vec::new();
             let old_blocks = was.map(|p| &p.blocks).unwrap_or(&none);
-            let mut w =
-                Writer { doc: d, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id, typed: &mut self.typed, stale: &mut self.stale, depth: 0 };
+            let mut w = Writer {
+                doc: d,
+                objects: &objects,
+                known: &mut self.known,
+                peer,
+                next_id: &mut self.next_id,
+                typed: &mut self.typed,
+                stale: &mut self.stale,
+                depth: 0,
+            };
             wrote |= story.write(&d.get_text(root.as_str()), old_blocks, &part.blocks, caret.filter(|p| p.story == key), &mut w)?;
         }
         for id in old.parts.keys() {
