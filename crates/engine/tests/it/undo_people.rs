@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use wordcraft_doc::{Block, Document, StoryRef};
+use std::sync::Arc;
+
+use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef, Table};
 use wordcraft_engine::{CollabLink, Session};
 
 const TEXT: &str = "alpha beta\ngamma delta\nepsilon";
@@ -35,13 +37,38 @@ fn run(s: &mut Session, id: &str, params: Value) -> bool {
     s.run(id, &params).is_ok()
 }
 
+/// The paragraphs of the body, those inside tables in place of the table.
+fn paragraphs(blocks: &[Arc<Block>], out: &mut Vec<Arc<Block>>) {
+    for b in blocks {
+        match &**b {
+            Block::Table(t) => t.rows.iter().flat_map(|r| &r.cells).for_each(|c| paragraphs(&c.blocks, out)),
+            Block::Para(_) => out.push(b.clone()),
+        }
+    }
+}
+
 fn body(s: &Session) -> String {
-    s.doc.plain_text(StoryRef::Body)
+    chars(s).into_iter().map(|c| c.0).collect()
+}
+
+/// The original text in one cell of a table, followed by an empty paragraph.
+fn in_a_cell() -> Document {
+    let mut doc = Document::from_text(TEXT);
+    let mut t = Table::new(1, 1, 400.0);
+    t.rows[0].cells[0].blocks = std::mem::take(&mut doc.body);
+    doc.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
+    doc
+}
+
+fn expected(cell: bool) -> String {
+    if cell { format!("{TEXT}\n") } else { TEXT.to_string() }
 }
 
 fn chars(s: &Session) -> Vec<(char, bool)> {
     let mut out = Vec::new();
-    for (i, b) in s.doc.body.iter().enumerate() {
+    let mut all = Vec::new();
+    paragraphs(&s.doc.body, &mut all);
+    for (i, b) in all.iter().enumerate() {
         if i > 0 {
             out.push(('\n', false));
         }
@@ -66,11 +93,12 @@ fn collapse(s: &mut Session) {
 struct Room {
     people: Vec<Session>,
     mail: Vec<Vec<Vec<u8>>>,
+    cell: bool,
 }
 
 impl Room {
-    fn new(ids: &[u64]) -> Room {
-        let mut first = Session::new(Document::from_text(TEXT));
+    fn new(ids: &[u64], cell: bool) -> Room {
+        let mut first = Session::new(if cell { in_a_cell() } else { Document::from_text(TEXT) });
         first.collab_set_verify(true);
         first.collab_seed(link(ids[0])).unwrap();
         assert!(first.collab_take_local().is_some());
@@ -84,8 +112,14 @@ impl Room {
             s.collab_join(l).unwrap();
             people.push(s);
         }
+        if cell {
+            for s in &mut people {
+                let pos = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0);
+                assert!(run(s, "caret.set", json!({"pos": pos})) && s.sel.focus.path.0.len() == 4, "the caret is in the cell");
+            }
+        }
         let mail = vec![Vec::new(); people.len()];
-        Room { people, mail }
+        Room { people, mail, cell }
     }
 
     fn send(&mut self, p: usize) {
@@ -166,7 +200,7 @@ impl Room {
             }
         }
         let s = &self.people[0];
-        if body(s) != TEXT {
+        if body(s) != expected(self.cell) {
             return Err(format!("the text after everyone undid everything is {:?}", body(s)));
         }
         let bold: String = chars(s).iter().filter(|c| c.1).map(|c| c.0).collect();
@@ -187,7 +221,7 @@ const ORDERS: [[u64; 3]; 6] = [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1
 fn a_letter_nobody_deleted_survives_two_people_undoing_everything_at_once() {
     for ids in [[1, 2], [2, 1]] {
         for (a, b) in [(1, 0), (0, 1)] {
-            let mut room = Room::new(&ids);
+            let mut room = Room::new(&ids, false);
             let mut rng = Rng(7);
             room.type_text(b, "B1", true);
             room.enter(b);
@@ -229,7 +263,7 @@ enum Act {
 #[test]
 fn an_undo_never_takes_equal_characters_typed_by_someone_else() {
     for ids in [[1, 2], [2, 1]] {
-        let mut room = Room::new(&ids);
+        let mut room = Room::new(&ids, false);
         let mut rng = Rng(3);
         room.type_text(0, "A1 ", false);
         room.settle(&mut rng);
@@ -322,8 +356,8 @@ fn script(seed: u64) -> Vec<Act> {
     acts
 }
 
-fn play(ids: [u64; 3], unique: bool, acts: &[Act]) -> Result<(), String> {
-    let mut room = Room::new(&ids);
+fn play(ids: [u64; 3], unique: bool, cell: bool, acts: &[Act]) -> Result<(), String> {
+    let mut room = Room::new(&ids, cell);
     let mut rng = Rng(99);
     let mut owner = std::collections::BTreeMap::new();
     for a in acts {
@@ -382,12 +416,12 @@ fn play(ids: [u64; 3], unique: bool, acts: &[Act]) -> Result<(), String> {
     room.check_original(std::env::var_os("WORDCRAFT_UNDO_STRICT_BOLD").is_some())
 }
 
-fn shrink(ids: [u64; 3], unique: bool, mut acts: Vec<Act>) -> Vec<Act> {
+fn shrink(ids: [u64; 3], unique: bool, cell: bool, mut acts: Vec<Act>) -> Vec<Act> {
     let mut i = 0;
     while i + 5 < acts.len() {
         let mut shorter = acts.clone();
         shorter.remove(i);
-        if std::panic::catch_unwind(|| play(ids, unique, &shorter)).map_or(true, |r| r.is_err()) {
+        if std::panic::catch_unwind(|| play(ids, unique, cell, &shorter)).map_or(true, |r| r.is_err()) {
             acts = shorter;
         } else {
             i += 1;
@@ -396,21 +430,30 @@ fn shrink(ids: [u64; 3], unique: bool, mut acts: Vec<Act>) -> Vec<Act> {
     acts
 }
 
-#[test]
-fn everyone_undoing_everything_gives_back_the_original() {
+fn everyone_undoes_everything(cell: bool) {
     let seeds: u64 = std::env::var("WORDCRAFT_UNDO_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(48);
     let from: u64 = std::env::var("WORDCRAFT_UNDO_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut failed = Vec::new();
     for seed in from..from + seeds {
         let acts = script(seed);
         let ids = ORDERS[(seed % 6) as usize];
-        if let Err(why) = play(ids, unique(seed), &acts) {
+        if let Err(why) = play(ids, unique(seed), cell, &acts) {
             println!("seed {seed}, peer ids {ids:?}: {why}");
             if std::env::var_os("WORDCRAFT_UNDO_SHRINK").is_some() {
-                println!("   smallest script: {:?}", shrink(ids, unique(seed), acts));
+                println!("   smallest script: {:?}", shrink(ids, unique(seed), cell, acts));
             }
             failed.push(seed);
         }
     }
     assert!(failed.is_empty(), "seeds that fail: {failed:?}");
+}
+
+#[test]
+fn everyone_undoing_everything_gives_back_the_original() {
+    everyone_undoes_everything(false);
+}
+
+#[test]
+fn everyone_undoing_everything_in_a_table_cell_gives_back_the_original() {
+    everyone_undoes_everything(true);
 }
