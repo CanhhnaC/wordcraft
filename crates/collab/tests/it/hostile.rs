@@ -1,9 +1,9 @@
 //! A peer that writes whatever it likes into the room, through Loro or as raw bytes: the apply
 //! path never panics, the model stays equal to the room, and the replica keeps working.
 
-use wordcraft_collab::loro::{ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig};
+use wordcraft_collab::loro::{ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig, TextDelta};
 use wordcraft_collab::{Error, Link, Replica};
-use wordcraft_doc::{CharProps, Document, Pos, Revision};
+use wordcraft_doc::{Block, CharProps, Document, Path, Pos, Revision, StoryRef, Table};
 
 use crate::converge::Rng;
 use crate::sync::Peer;
@@ -192,4 +192,84 @@ fn a_revision_numbered_anywhere_costs_only_its_entry() {
         let newcomer = Peer::join(&honest);
         assert!(honest.doc.same_content(&newcomer.doc), "{number}: a tracked change made after it");
     }
+}
+
+/// A room holding one table of one cell: the table's id and the text root of the cell.
+fn one_cell_room() -> (Peer, LoroDoc, String, String) {
+    let mut doc = Document::from_text("before\nafter");
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 1, 400.0))).unwrap();
+    let honest = Peer::seed(doc);
+    let evil = peer_of(&honest);
+    let table = evil
+        .get_text("body")
+        .to_delta()
+        .iter()
+        .find_map(|d| match d {
+            TextDelta::Insert { attributes: Some(a), .. } => match a.get("t") {
+                Some(LoroValue::String(s)) => Some(s.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let LoroValue::Map(all) = evil.get_value() else { panic!() };
+    let cell = all.keys().find(|k| k.starts_with(&format!("cell:{table}:"))).unwrap().to_string();
+    (honest, evil, table, cell)
+}
+
+/// Puts `times` placeholders of table `table` at the start of `text`.
+fn place(evil: &LoroDoc, text: &str, table: &str, times: usize) {
+    let text = evil.get_text(text);
+    text.insert(0, &"\u{fffc}".repeat(times)).unwrap();
+    text.mark(0..times, "t", table).unwrap();
+}
+
+/// Gives the room's changes to the copy already there and to one joining now; returns the tables
+/// each shows.
+fn tables_shown(honest: &mut Peer, evil: &LoroDoc) -> usize {
+    fn count(blocks: &[std::sync::Arc<Block>]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match &**b {
+                Block::Table(t) => 1 + t.rows.iter().flat_map(|r| &r.cells).map(|c| count(&c.blocks)).sum::<usize>(),
+                Block::Para(_) => 0,
+            })
+            .sum()
+    }
+    evil.commit();
+    honest.r.link().receive(&evil.export(ExportMode::updates(&honest.r.link().doc().oplog_vv())).unwrap());
+    honest.r.apply(&mut honest.doc, &mut []).unwrap();
+    honest.r.check(&honest.doc).unwrap();
+    let newcomer = Peer::join(honest);
+    assert!(newcomer.doc.same_content(&honest.doc), "a newcomer reads the same");
+    count(&honest.doc.body)
+}
+
+#[test]
+fn a_table_is_read_once_however_often_its_placeholder_is_repeated() {
+    // In a cell of itself, twice.
+    let (mut honest, evil, table, cell) = one_cell_room();
+    place(&evil, &cell, &table, 2);
+    assert_eq!(tables_shown(&mut honest, &evil), 1);
+
+    // Many times in the body.
+    let (mut honest, evil, table, _) = one_cell_room();
+    place(&evil, "body", &table, 2000);
+    assert_eq!(tables_shown(&mut honest, &evil), 1);
+
+    // A chain of tables, each holding the next twice.
+    let (mut honest, evil, table, cell) = one_cell_room();
+    let mut holder = cell;
+    for i in 1..40 {
+        let next = format!("{i:x}.1");
+        for list in ["rows", "cols"] {
+            evil.get_movable_list(format!("{list}:{next}").as_str()).insert(0, "a.1").unwrap();
+        }
+        evil.get_map(format!("tbl:{next}").as_str()).insert("c:a.1:a.1|~end", entry_of("\"a.1\"".into())).unwrap();
+        place(&evil, &holder, &next, 2);
+        holder = format!("cell:{next}:a.1:a.1");
+        evil.get_text(holder.as_str()).insert(0, "\u{2029}").unwrap();
+    }
+    assert_ne!(table, "1.1");
+    assert_eq!(tables_shown(&mut honest, &evil), 40);
 }

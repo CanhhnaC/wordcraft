@@ -1457,3 +1457,35 @@ fn a_mark_whose_revision_is_gone_reads_the_same_live_and_on_a_fresh_join() {
         clean(&mut b);
     }
 }
+
+#[test]
+fn a_table_two_people_brought_back_at_once_shows_once_and_stays_when_the_shown_one_goes() {
+    let mut a = numbered_table(2, 2);
+    let mut b = join(&a);
+    pass(&mut a, &mut b);
+    for s in [&mut a, &mut b] {
+        in_cell(s, 0, 0);
+        run(s, "table.deleteTable", json!({}));
+    }
+    exchange(&mut a, &mut b);
+    for s in [&mut a, &mut b] {
+        run(s, "edit.undo", json!({}));
+    }
+    exchange(&mut a, &mut b);
+    let tables = |s: &Session| s.doc.body.iter().filter(|b| matches!(***b, wordcraft_doc::Block::Table(_))).count();
+    let fresh = join(&a);
+    for s in [&a, &b, &fresh] {
+        assert_eq!(tables(s), 1, "one of the two placeholders shows the table");
+    }
+    assert!(a.doc.same_content(&b.doc) && a.doc.same_content(&fresh.doc));
+    in_cell(&mut a, 0, 0);
+    run(&mut a, "table.deleteTable", json!({}));
+    exchange(&mut a, &mut b);
+    let fresh = join(&a);
+    for s in [&a, &b, &fresh] {
+        assert_eq!(tables(s), 1, "the other placeholder shows it now");
+    }
+    assert!(a.doc.same_content(&b.doc) && a.doc.same_content(&fresh.doc));
+    clean(&mut a);
+    clean(&mut b);
+}

@@ -293,15 +293,17 @@ fn hex(bytes: &[u8]) -> String {
 struct Maps<'a> {
     doc: &'a LoroDoc,
     depth: StdCell<usize>,
-    /// Tables read whole while this was in use.
+    /// Tables read while this was in use. Each is read once: a later placeholder of the same
+    /// table, in it or anywhere else, reads as an empty paragraph.
     fresh: RefCell<HashSet<String>>,
+    repeated: StdCell<bool>,
     /// Cell texts of tables taken out of the model while this was in use.
     gone: RefCell<Vec<String>>,
 }
 
 impl<'a> Maps<'a> {
     fn new(doc: &'a LoroDoc) -> Maps<'a> {
-        Maps { doc, depth: StdCell::new(0), fresh: RefCell::new(HashSet::new()), gone: RefCell::new(Vec::new()) }
+        Maps { doc, depth: StdCell::new(0), fresh: RefCell::new(HashSet::new()), repeated: StdCell::new(false), gone: RefCell::new(Vec::new()) }
     }
 }
 
@@ -315,11 +317,15 @@ impl Lookup for Maps<'_> {
         if depth >= table::MAX_DEPTH {
             return None;
         }
+        if !self.fresh.borrow_mut().insert(id.to_string()) {
+            self.repeated.set(true);
+            return None;
+        }
         self.depth.set(depth + 1);
         let read = table::read(self.doc, self, id);
         self.depth.set(depth);
-        if read.is_some() {
-            self.fresh.borrow_mut().insert(id.to_string());
+        if read.is_none() {
+            self.fresh.borrow_mut().remove(id);
         }
         read
     }
@@ -427,7 +433,6 @@ fn read_stories(d: &LoroDoc, look: &Maps<'_>, doc: &mut Document) -> BTreeMap<St
         doc.parts.insert(id, Part { kind, blocks, body });
         stories.insert(StoryRef::Part(id), story);
     }
-    let _ = table::dedupe_tables(&mut stories, doc);
     stories
 }
 
@@ -454,6 +459,11 @@ pub struct Replica {
     /// Some text read refers to a revision the room does not hold, so the model leaves it out:
     /// a revision that arrives afterwards may be that one.
     dangling: bool,
+    /// Some table has more than one placeholder. Which one shows it depends on all of them, so
+    /// the room is read whole while this holds.
+    repeats: bool,
+    /// This copy wrote while `repeats` held, and has not read the room again since.
+    stale: bool,
     /// Where new list ids come from, set on the numbering read from the room.
     lane: wordcraft_doc::IdLane,
     story_limit: usize,
@@ -522,6 +532,8 @@ impl Replica {
             nums: Vec::new(),
             top_num: None,
             dangling: false,
+            repeats: false,
+            stale: false,
             lane: wordcraft_doc::IdLane::default(),
             story_limit: MAX_STORY_CHARS,
             caret: None,
@@ -552,7 +564,7 @@ impl Replica {
     /// Whether [`Replica::apply`] has anything to bring into the model: bytes the link received,
     /// or content handed over with [`Replica::add_blob`].
     pub fn has_pending(&self) -> bool {
-        self.link.has_pending() || !lock(&self.inbox).is_empty()
+        self.link.has_pending() || self.stale || !lock(&self.inbox).is_empty()
     }
 
     pub fn peer(&self) -> u64 {
@@ -637,6 +649,7 @@ impl Replica {
             self.link.doc.set_next_commit_origin(origin);
         }
         self.link.doc.commit();
+        self.stale |= wrote && self.repeats;
         self.redo_dead = self.redo_dead.min(self.undo.redo_count());
         self.synced = doc.clone();
         self.view = view;
@@ -763,12 +776,12 @@ impl Replica {
     /// Imports what arrived and rebuilds what it touched in `doc` (the model as of the last
     /// sync), moving `positions` with the text around them.
     pub fn apply(&mut self, doc: &mut Document, positions: &mut [Pos]) -> Result<Synced, Error> {
-        let anchors: Vec<Anchor> = if self.link.has_pending() { positions.iter().map(|p| self.anchor(p)).collect() } else { Vec::new() };
+        let anchors: Vec<Anchor> = if self.has_pending() { positions.iter().map(|p| self.anchor(p)).collect() } else { Vec::new() };
         let held = self.link.doc.oplog_vv();
         self.link.import_queued()?;
         let mut out = Synced { arrived: self.link.doc.oplog_vv() != held, ..Synced::default() };
         let inbox = std::mem::take(&mut *lock(&self.inbox));
-        if inbox.is_empty() {
+        if inbox.is_empty() && !self.stale {
             return Ok(out);
         }
         let before = doc.clone();
@@ -842,10 +855,6 @@ impl Replica {
         let mut texts = inbox.texts;
         let cells: BTreeMap<String, Changes> = texts.extract_if(.., |root, _| table::is_cell_root(root)).collect();
         self.read_texts(&d, &look, doc, &texts, &reloaded)?;
-        for id in table::dedupe_tables(&mut self.stories, doc) {
-            look.fresh.borrow_mut().remove(&id);
-            inbox.tables.entry(id).or_default();
-        }
         self.read_tables(&d, &look, doc, &inbox.tables, &cells, notices)?;
         let gone = look.gone.take();
         if !notices.contains(&Notice::TableLoss) && gone.iter().any(|r| self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0) {
@@ -857,7 +866,10 @@ impl Replica {
         for (name, keys) in inbox.maps {
             self.read_map(&d, doc, &name, keys, notices);
         }
-        let _ = table::dedupe_tables(&mut self.stories, doc);
+        // A read of part of the room cannot tell which placeholder of a table comes first.
+        if self.stale || self.repeats || look.repeated.get() || (!look.fresh.borrow().is_empty() && table::repeated(&self.stories)) {
+            self.reread(doc, notices)?;
+        }
         Ok(())
     }
 
@@ -899,14 +911,14 @@ impl Replica {
             if !story.ids.get(b).is_some_and(|i| i.holds(t)) {
                 continue;
             }
-            let Some((fresh_table, shape)) = table::read(d, look, t) else { continue };
-            look.fresh.borrow_mut().insert(t.clone());
+            let Some((fresh_table, shape)) = look.table(t) else { continue };
             let mut gone = Vec::new();
             if let Ids::Table(old) = &story.ids[b] {
                 old.roots(&mut gone);
             }
             let mut now = Vec::new();
             shape.roots(&mut now);
+            let now: HashSet<String> = now.into_iter().collect();
             lost |= gone.iter().any(|r| !now.contains(r) && self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0);
             let block = Block::Table(fresh_table);
             if *blocks[b] != block {
@@ -1145,7 +1157,10 @@ impl Replica {
         }
         let mut was = Vec::new();
         self.stories.values().for_each(|s| s.collect_roots(&mut was));
-        self.stories = read_stories(&d, &Maps::new(&d), doc);
+        let look = Maps::new(&d);
+        self.stories = read_stories(&d, &look, doc);
+        self.repeats = look.repeated.get();
+        self.stale = false;
         let mut now = Vec::new();
         self.stories.values().for_each(|s| s.collect_roots(&mut now));
         let now: HashSet<String> = now.into_iter().collect();
@@ -1160,7 +1175,9 @@ impl Replica {
     fn read_everything(&mut self) -> Document {
         let d = self.link.doc.clone();
         let mut doc = Document::default();
-        self.stories = read_stories(&d, &Maps::new(&d), &mut doc);
+        let look = Maps::new(&d);
+        self.stories = read_stories(&d, &look, &mut doc);
+        self.repeats = look.repeated.get();
         doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
@@ -1213,6 +1230,10 @@ impl Replica {
     /// The main check: the synced model equals the model read afresh from the room, and each
     /// story's spans add up to its text. Returns what differs.
     pub fn check(&self, doc: &Document) -> Result<(), String> {
+        // The next apply reads the room again; until then the model is behind it.
+        if self.stale {
+            return Ok(());
+        }
         for story in self.stories.values() {
             let len = self.link.doc.get_text(story.root.as_str()).len_unicode();
             if story.len() != len {

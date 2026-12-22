@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use loro::cursor::PosType;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use loro::{LoroDoc, LoroMap, LoroText, LoroValue, TextDelta};
 use wordcraft_doc::{Block, Blocks, Pos, Table};
@@ -27,6 +27,7 @@ fn note_gone(old: &[Ids], now: &[Ids], look: &dyn Lookup) {
     }
     let mut kept = Vec::new();
     collect(now, &mut kept);
+    let kept: HashSet<String> = kept.into_iter().collect();
     let mut was = Vec::new();
     collect(old, &mut was);
     was.retain(|r| !kept.contains(r));
@@ -321,6 +322,7 @@ impl Story {
             shift += grow;
         }
         let text_len = text.len_unicode();
+        let mut old = Vec::new();
         for &(first, last, from, len) in placed.iter().rev() {
             let to = if last == n { text_len } else { (from + len).min(text_len) };
             let parsed = flat::parse(&slice(text, from, to)?, look, from == 0 && to == text_len);
@@ -334,9 +336,9 @@ impl Story {
             }
             blocks.splice(first..last, fresh);
             self.spans.splice(first..last, parsed.lens);
-            let old: Vec<Ids> = self.ids.splice(first..last, parsed.ids).collect();
-            note_gone(&old, &self.ids, look);
+            old.extend(self.ids.splice(first..last, parsed.ids));
         }
+        note_gone(&old, &self.ids, look);
         Ok(())
     }
 
