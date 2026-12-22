@@ -463,12 +463,12 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     sel_result(s)
 }
 
-/// without allocating `remap`/`kept` or running the rewrite pass.
 /// Retain only revision entries still referenced by `doc`, compacting `doc.revisions` and remapping
 /// surviving references (or clearing invalid out-of-bounds ones). On the common path with no
 /// surviving references, the walk avoids heap allocation for paragraphs, non-nested tables, and
 /// non-nested inline objects (an iterative stack allocates only for tables inside tables or groups
 /// inside groups), `BTreeSet::new()` never allocates, and `doc.revisions.clear()` runs directly
+/// without allocating `remap`/`kept` or running the rewrite pass.
 fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
     let old_len = doc.revisions.len();
     let mut used = std::collections::BTreeSet::new();

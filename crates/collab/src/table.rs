@@ -33,7 +33,7 @@ use crate::flat::{Ids, Lookup};
 use crate::schema::TBL;
 use crate::story::{Story, Writer};
 
-/// Most columns and rows one table is read with.
+/// Table size limits: a write over any is refused; a read cuts rows and columns to theirs.
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 32_767;
 const MAX_CELLS: usize = 30_000;
@@ -639,8 +639,7 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
     Some((Table { props, grid, rows, controls }, TableShape { id: id.to_string(), cols, rows: shape_rows, nested }))
 }
 
-/// The tables the room holds, with how many of their rows' cells hold text: only ids with
-/// containers named by a table's roots count.
+/// The text roots of the cells table `id` has entries for.
 pub(crate) fn roots_of(d: &LoroDoc, id: &str) -> Vec<String> {
     let map = d.get_map(tbl_root(id).as_str());
     let mut out = BTreeSet::new();
