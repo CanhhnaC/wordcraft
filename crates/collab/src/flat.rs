@@ -161,9 +161,9 @@ pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
         let table = text_attr(a, K_TABLE);
         let object = text_attr(a, K_OBJECT);
         for c in insert.chars() {
-            let (t, id) = if brk {
+            let (t, id) = if brk && c == BREAK {
                 (Tok::Break, None)
-            } else if table.is_some() {
+            } else if table.is_some() && c == PLACEHOLDER {
                 (Tok::Table, table.clone())
             } else if object.is_some() && c == PLACEHOLDER {
                 (Tok::Obj, object.clone())
@@ -238,6 +238,10 @@ impl Building {
 /// Reads blocks from `delta`, a slice of a story that starts at a block. `whole` says the slice
 /// is the whole story, which gets an empty paragraph when it holds nothing: a story the people
 /// in a room emptied between them still has a paragraph to type in.
+///
+/// The break and table marks count only on the character they belong to ([`BREAK`],
+/// [`PLACEHOLDER`]). Loro's undo re-marks a break when it undoes another mark of exactly the same
+/// range, and a letter that lands inside the new mark would otherwise be read as a paragraph break.
 pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Parsed {
     let mut out = Parsed { blocks: Vec::new(), lens: Vec::new(), ids: Vec::new() };
     let mut cur = Building::new();
@@ -251,18 +255,21 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
     for d in delta {
         let TextDelta::Insert { insert, attributes } = d else { continue };
         let a = attributes.as_ref();
-        if a.is_some_and(|a| a.contains_key(K_BREAK)) {
-            for _ in insert.chars() {
+        let brk = a.is_some_and(|a| a.contains_key(K_BREAK));
+        let table = text_attr(a, K_TABLE);
+        let object_id = text_attr(a, K_OBJECT);
+        let object = object_id.as_deref().and_then(|id| look.object(id));
+        let mut props: Option<CharProps> = None;
+        for c in insert.chars() {
+            if brk && c == BREAK {
                 cur.toks += 1;
                 cur.p.props = value_of::<ParaProps, _>(P_PARA, a);
                 cur.p.mark = value_of::<CharProps, _>(P_MARK, a);
                 cur.p.section = text_attr(a, K_SECTION).and_then(|s| serde_json::from_str::<SectionProps>(&s).ok()).map(Box::new);
                 finish(&mut out, &mut cur);
+                continue;
             }
-            continue;
-        }
-        if let Some(id) = text_attr(a, K_TABLE) {
-            for _ in insert.chars() {
+            if let (Some(id), true) = (&table, c == PLACEHOLDER) {
                 if cur.toks > 0 {
                     finish(&mut out, &mut cur);
                 }
@@ -278,32 +285,28 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
                 };
                 out.lens.push(1);
                 out.ids.push(Ids::Table(Box::new(shape)));
+                continue;
             }
-            continue;
-        }
-        let props = match a {
-            None => CharProps::default(),
-            Some(a) => match &cached {
-                Some((key, props)) if key == a => CharProps::clone(props),
-                _ => {
-                    let props = value_of::<CharProps, _>(P_CHAR, Some(a));
-                    cached = Some((a.clone(), props.clone()));
-                    props
-                }
-            },
-        };
-        let object_id = text_attr(a, K_OBJECT);
-        let object = object_id.as_deref().and_then(|id| look.object(id));
-        for c in insert.chars() {
             cur.toks += 1;
+            let props = props.get_or_insert_with(|| match a {
+                None => CharProps::default(),
+                Some(a) => match &cached {
+                    Some((key, props)) if key == a => CharProps::clone(props),
+                    _ => {
+                        let props = value_of::<CharProps, _>(P_CHAR, Some(a));
+                        cached = Some((a.clone(), props.clone()));
+                        props
+                    }
+                },
+            });
             if c == PLACEHOLDER {
                 if let (Some(o), Some(id)) = (&object, &object_id) {
                     cur.p.objects.push(o.clone());
                     cur.ids.push(id.clone());
-                    cur.push(c, &props);
+                    cur.push(c, props);
                 }
             } else {
-                cur.push(c, &props);
+                cur.push(c, props);
             }
         }
     }

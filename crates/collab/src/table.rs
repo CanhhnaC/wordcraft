@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use wordcraft_doc::props::{CellProps, RowProps, TableProps};
-use wordcraft_doc::{Block, Blocks, Cell, ControlWrap, Document, Paragraph, Row, StoryRef, Table};
+use wordcraft_doc::{Block, Blocks, Cell, ControlWrap, Document, Paragraph, Path, Pos, Row, StoryRef, Table};
 
 use crate::Error;
 use crate::diff::{Op, diff};
@@ -350,17 +350,17 @@ fn empty_old() -> Blocks {
 
 /// Writes the change from `old` (the table and the ids it was matched to) to `new` for table
 /// `id`, and returns the ids `new` is matched to. Without an old table, writes a new one.
-pub(crate) fn write(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new: &Table) -> Result<TableShape, Error> {
+pub(crate) fn write(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new: &Table, caret: Option<&Pos>) -> Result<TableShape, Error> {
     if w.depth >= MAX_DEPTH {
         return Err(Error::TooDeep);
     }
     w.depth += 1;
-    let out = write_in(w, id, old, new);
+    let out = write_in(w, id, old, new, caret);
     w.depth -= 1;
     out
 }
 
-fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new: &Table) -> Result<TableShape, Error> {
+fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new: &Table, caret: Option<&Pos>) -> Result<TableShape, Error> {
     let d = w.doc.clone();
     let fresh = old.is_none();
     let mut ent = Entries { id, map: d.get_map(tbl_root(id).as_str()), held: Held { entries: None }, fresh };
@@ -495,7 +495,8 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
             let none = empty_old();
             let before = if old_cell.is_some() { before } else { &none };
             if !same_blocks(before, &cell.blocks) || old_cell.is_none() {
-                if story.write(&text, before, &cell.blocks, w)? {
+                let in_cell = caret.filter(|p| p.path.0.len() > 3 && p.path.0[1] as usize == j && p.path.0[2] as usize == k).map(|p| Pos::new(p.story, Path(p.path.0[3..].to_vec()), p.off));
+                if story.write(&text, before, &cell.blocks, in_cell.as_ref(), w)? {
                     w.typed.insert(story.root.clone());
                 }
             }
