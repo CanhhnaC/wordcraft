@@ -158,8 +158,6 @@ fn remap_row_props(mut r: &mut crate::props::RowProps, remap: &[Option<u32>]) ->
     changed
 }
 
-// A cell's tracked merge, in the cell's properties as they are and in any it had before a
-// formatting change (one is built without it, but one from elsewhere may hold it).
 fn collect_cell_props(mut c: &crate::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
         if let Some(m) = c.merge_change {

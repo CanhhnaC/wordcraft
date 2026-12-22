@@ -36,9 +36,11 @@ use crate::story::{Story, Writer};
 /// Most columns and rows one table is read with.
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 32_767;
+const MAX_CELLS: usize = 30_000;
 /// Deepest table nesting written or read.
 pub(crate) const MAX_DEPTH: usize = 40;
 const CONTROLS: &str = "~controls";
+const BARE: &str = "~bare";
 const END: &str = "~end";
 
 pub(crate) fn tbl_root(t: &str) -> String {
@@ -345,6 +347,13 @@ pub(crate) fn write(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShap
     if w.depth >= MAX_DEPTH {
         return Err(Error::TooDeep);
     }
+    if new.rows.len() > MAX_ROWS
+        || new.grid.len() > MAX_COLS
+        || new.rows.iter().any(|r| r.cells.len() > MAX_COLS)
+        || new.rows.iter().map(|r| r.cells.len()).sum::<usize>() > MAX_CELLS
+    {
+        return Err(Error::TooBig);
+    }
     w.depth += 1;
     let out = write_in(w, id, old, new, caret);
     w.depth -= 1;
@@ -490,8 +499,17 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
                 None => (Story::new(cell_root(id, &rid, &col)), None),
             };
             let was_end = old_ends.get(&col);
-            if old_cell.is_none_or(|o| o.props != cell.props || o.controls != cell.controls) || was_end != Some(&end) || old_dirty.contains(&col) {
+            let bare = cell.blocks.is_empty();
+            let was_bare = old_cell.is_some_and(|o| o.blocks.is_empty());
+            if old_cell.is_none_or(|o| o.props != cell.props || o.controls != cell.controls)
+                || was_end != Some(&end)
+                || old_dirty.contains(&col)
+                || bare != was_bare
+            {
                 let mut fields = props_fields(&cell.props, &cell.controls);
+                if bare || was_bare {
+                    fields.insert(BARE.to_string(), bare.to_string());
+                }
                 fields.insert(END.to_string(), Value::String(end).to_string());
                 ent.set(w, &owner, &fields)?;
             }
@@ -561,7 +579,7 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
     let mut shape_rows = Vec::with_capacity(row_ids.len());
     for rid in &row_ids {
         let (row_props, row_controls) = from_fields::<RowProps>(owners.get(format!("r:{rid}").as_str()));
-        let mut found: Vec<(usize, &str, CellProps, ControlWrap, bool)> = Vec::new();
+        let mut found: Vec<(usize, &str, CellProps, ControlWrap, bool, bool)> = Vec::new();
         for (c, fields) in by_row.get(rid.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(&start), Some(end)) = (col_idx.get(c), fields.get(END).and_then(Value::as_str)) else { continue };
             let (mut cp, cc) = from_fields::<CellProps>(Some(fields));
@@ -574,7 +592,8 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
                 cp.span = (e - start + 1) as u32;
                 changed = true;
             }
-            found.push((start, c, cp, cc, changed));
+            let bare = fields.get(BARE).and_then(Value::as_bool).unwrap_or(false);
+            found.push((start, c, cp, cc, changed, bare));
         }
         found.sort_by_key(|f| f.0);
         found.dedup_by_key(|f| f.0);
@@ -582,14 +601,18 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
         let mut shapes: Vec<CellShape> = Vec::with_capacity(found.len());
         let mut starts_of: Vec<usize> = Vec::new();
         let mut at = (row_props.grid_before as usize).min(63);
-        let push = |cells: &mut Vec<Cell>, shapes: &mut Vec<CellShape>, col: &str, props: CellProps, controls: ControlWrap, dirty: bool| {
-            let root = cell_root(id, rid, col);
-            let mut story = Story::new(root.clone());
-            let blocks = story.read_all(&d.get_text(root.as_str()), look);
-            cells.push(Cell { props, blocks, controls });
-            shapes.push(CellShape { col: col.to_string(), story, dirty });
-        };
-        for (start, c, cp, cc, changed) in found {
+        let push =
+            |cells: &mut Vec<Cell>, shapes: &mut Vec<CellShape>, col: &str, props: CellProps, controls: ControlWrap, dirty: bool, bare: bool| {
+                let root = cell_root(id, rid, col);
+                let mut story = Story::new(root.clone());
+                let mut blocks = story.read_all(&d.get_text(root.as_str()), look);
+                if bare && blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.text.is_empty())) {
+                    blocks.clear();
+                }
+                cells.push(Cell { props, blocks, controls });
+                shapes.push(CellShape { col: col.to_string(), story, dirty });
+            };
+        for (start, c, cp, cc, changed, bare) in found {
             if start < at
                 && let (Some(prev), Some(&ps)) = (cells.last_mut(), starts_of.last())
             {
@@ -600,12 +623,12 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
             }
             while at < start {
                 let col = &cols[at];
-                push(&mut cells, &mut shapes, col, CellProps { span: 1, ..CellProps::default() }, ControlWrap::default(), true);
+                push(&mut cells, &mut shapes, col, CellProps { span: 1, ..CellProps::default() }, ControlWrap::default(), true, false);
                 starts_of.push(at);
                 at += 1;
             }
             let span = cp.span.clamp(1, 63) as usize;
-            push(&mut cells, &mut shapes, c, cp, cc, changed);
+            push(&mut cells, &mut shapes, c, cp, cc, changed, bare);
             starts_of.push(start);
             at = start + span;
         }

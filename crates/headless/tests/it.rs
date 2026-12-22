@@ -17,11 +17,11 @@ fn sample() -> Document {
 }
 
 #[test]
-fn a_docx_seeds_a_room_at_schema_2() {
+fn a_docx_seeds_a_room_at_the_current_schema() {
     let file = wordcraft_docx::write(&sample()).unwrap();
     let got = import(&file, &Limits::default()).unwrap();
-    assert_eq!(got.schema, 2);
-    assert_eq!(SCHEMA, 2);
+    assert_eq!(got.schema, 3);
+    assert_eq!(SCHEMA, 3);
     let doc = open(&got.snapshot, &got.media).unwrap();
     assert_eq!(text(&doc), ["Title", "First paragraph", "Second paragraph"]);
 }

@@ -1036,7 +1036,7 @@ fn three_people_tracking_changes_converge_whatever_bytes_arrive() {
 }
 
 /// The same with Undo and Redo. Loro's undo can re-assert a mark over a neighbour's character
-/// written at the same time (see the note on phase 5), so a character can then show as another
+/// written at the same time, so a character can then show as another
 /// person's tracked insertion: that is not checked here.
 #[test]
 fn three_people_tracking_and_undoing_converge_whatever_bytes_arrive() {

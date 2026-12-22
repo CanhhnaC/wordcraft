@@ -69,7 +69,6 @@ fn a_row_deleted_while_another_moves_it_and_types_in_it() {
     a.commit();
     let b = LoroDoc::new();
     b.import(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
-    // A moves r1 to the end and types in its cell; B deletes r1.
     a.get_movable_list("rows:t").mov(0, 2).unwrap();
     a.get_text("cell:t:r1").insert(0, "typed").unwrap();
     b.get_movable_list("rows:t").delete(0, 1).unwrap();
@@ -78,8 +77,6 @@ fn a_row_deleted_while_another_moves_it_and_types_in_it() {
     sync(&a, &b);
     let order = |d: &LoroDoc| d.get_movable_list("rows:t").to_vec();
     assert_eq!(order(&a), order(&b));
-    // The outcome is what the design note must define: whichever it is, both agree and the text stays.
-    eprintln!("rows after delete vs move: {:?}", order(&a));
     assert_eq!(a.get_text("cell:t:r1").to_string(), "typed");
 }
 
@@ -103,11 +100,9 @@ fn undo_of_a_delete_that_lost_to_a_move_does_not_double_a_row() {
     b.get_movable_list("rows:t").mov(0, 2).unwrap();
     b.commit();
     sync(&a, &b);
-    eprintln!("after delete vs move: {:?}", row_ids(&a));
     undo.undo().unwrap();
     a.commit();
     sync(&a, &b);
-    eprintln!("after A's undo: {:?} / {:?}", row_ids(&a), row_ids(&b));
     assert_eq!(row_ids(&a), row_ids(&b));
     let mut ids = row_ids(&a);
     ids.sort();
@@ -131,60 +126,9 @@ fn undo_and_redo_of_a_row_someone_typed_in() {
     undo.undo().unwrap();
     a.commit();
     sync(&a, &b);
-    eprintln!("after undo: {:?} text {:?}", row_ids(&a), a.get_text("cell:t:r1").to_string());
     assert_eq!(a.get_text("cell:t:r1").to_string(), "typed by b");
     undo.redo().unwrap();
     a.commit();
     sync(&a, &b);
-    eprintln!("after redo: {:?} / {:?}", row_ids(&a), row_ids(&b));
     assert_eq!(row_ids(&a), row_ids(&b));
-}
-
-#[test]
-fn many_root_texts_cost() {
-    use std::time::Instant;
-    use wordcraft_collab::loro::LoroValue;
-    for (rows, cols) in [(200usize, 10usize), (2000, 10)] {
-        let a = LoroDoc::new();
-        a.config_default_text_style(Some(wordcraft_collab::loro::StyleConfig { expand: wordcraft_collab::loro::ExpandType::None }));
-        let t0 = Instant::now();
-        for r in 0..rows {
-            a.get_movable_list("rows:t").push(format!("r{r}")).unwrap();
-            for c in 0..cols {
-                let t = a.get_text(format!("cell:t:r{r}:c{c}").as_str());
-                t.insert(0, "x\u{2029}").unwrap();
-                t.mark(1..2, "b", LoroValue::Bool(true)).unwrap();
-                t.mark(1..2, "p:align", LoroValue::from("\"left\"")).unwrap();
-            }
-        }
-        a.commit();
-        let seed = t0.elapsed();
-        let snap = a.export(ExportMode::Snapshot).unwrap();
-        let t1 = Instant::now();
-        let b = LoroDoc::new();
-        b.config_default_text_style(Some(wordcraft_collab::loro::StyleConfig { expand: wordcraft_collab::loro::ExpandType::None }));
-        b.import(&snap).unwrap();
-        let join = t1.elapsed();
-        let t2 = Instant::now();
-        let mut n = 0;
-        for r in 0..rows {
-            for c in 0..cols {
-                n += b.get_text(format!("cell:t:r{r}:c{c}").as_str()).len_unicode();
-            }
-        }
-        let read = t2.elapsed();
-        let t3 = Instant::now();
-        let vv = b.oplog_vv();
-        b.get_text("cell:t:r5:c5").insert(0, "k").unwrap();
-        b.commit();
-        let upd = b.export(ExportMode::updates(&vv)).unwrap();
-        let t4 = Instant::now();
-        a.import(&upd).unwrap();
-        eprintln!(
-            "{rows}x{cols}: seed {seed:?}, snapshot {} KB, join {join:?}, read all {read:?} ({n}), local key {:?}, remote import {:?}",
-            snap.len() / 1024,
-            t3.elapsed(),
-            t4.elapsed()
-        );
-    }
 }

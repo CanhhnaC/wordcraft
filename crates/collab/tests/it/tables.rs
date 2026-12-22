@@ -379,3 +379,29 @@ fn undoing_a_row_someone_typed_in_takes_the_row_and_tells_the_typist() {
     assert_eq!(grid(&b.doc).len(), 4);
     assert!(lost(&b), "the typist is told");
 }
+
+#[test]
+fn a_cell_with_no_block_at_all_is_read_back_as_it_was_written() {
+    let mut a = seeded(2, 2);
+    a.edit(|d| table_at(d, 1).rows[1].cells[0].blocks.clear());
+    a.step += 1;
+    a.r.flush(&a.doc, a.step).unwrap();
+    a.r.check(&a.doc).unwrap();
+    let b = Peer::join(&a);
+    assert!(a.doc.same_content(&b.doc));
+    a.edit(|d| type_in(d, 1, 0, "back"));
+    a.step += 1;
+    a.r.flush(&a.doc, a.step).unwrap();
+    a.r.check(&a.doc).unwrap();
+}
+
+#[test]
+fn a_table_too_big_for_the_room_stops_the_write_instead_of_being_cut() {
+    let mut doc = Document::from_text("before\nafter");
+    let mut wide = Table::new(1, 2, 400.0);
+    wide.grid = vec![1.0; 300];
+    wide.rows[0].cells = (0..300).map(|_| wordcraft_doc::Cell::empty()).collect();
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(wide)).unwrap();
+    let mut r = wordcraft_collab::Replica::new(wordcraft_collab::Link::new());
+    assert!(matches!(r.seed(&doc), Err(wordcraft_collab::Error::TooBig)));
+}
