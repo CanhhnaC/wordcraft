@@ -541,7 +541,7 @@ impl Replica {
         };
         let view = r.read_everything();
         (r.synced, r.dangling) = revs::to_model(&view, &r.nums);
-        r.view = if r.nums.is_empty() { None } else { Some(revs::to_room(&r.synced, &r.nums)) };
+        r.view = if r.nums.is_empty() { None } else { Some(revs::to_room(&r.synced, &r.nums).0) };
         r
     }
 
@@ -620,17 +620,13 @@ impl Replica {
     }
 
     fn write(&mut self, doc: &Document, origin: &str) -> Result<bool, Error> {
-        let plan = if self.nums.is_empty() && doc.revisions.is_empty() {
-            None
-        } else {
-            Some(revs::plan(&self.synced.revisions, &self.nums, &doc.revisions, revs::lane_of(self.link.peer()), self.top_num))
-        };
-        let view = plan.as_ref().map(|p| revs::to_room(doc, &p.nums));
+        let plan = revs::plan(&self.synced.revisions, &self.nums, &doc.revisions, revs::lane_of(self.link.peer()), self.top_num);
+        let (view, dropped) = revs::to_room(doc, &plan.nums);
         let (old, took_synced) = match self.view.take() {
             Some(v) => (v, false),
             None => (std::mem::take(&mut self.synced), true),
         };
-        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, view.as_ref().unwrap_or(doc), plan.as_ref())));
+        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, &view, &plan)));
         let wrote = match result {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => {
@@ -649,11 +645,11 @@ impl Replica {
         self.stale |= wrote && self.repeats;
         self.redo_dead = self.redo_dead.min(self.undo.redo_count());
         self.synced = doc.clone();
-        self.view = view;
-        if let Some(p) = plan {
-            self.top_num = self.top_num.into_iter().chain(p.nums.iter().copied()).max();
-            self.nums = p.nums;
-        }
+        // What was left out of the room has to leave the model too.
+        self.stale |= dropped;
+        self.view = (!plan.nums.is_empty()).then_some(view);
+        self.top_num = self.top_num.into_iter().chain(plan.nums.iter().copied()).max();
+        self.nums = plan.nums;
         Ok(wrote)
     }
 
@@ -665,7 +661,7 @@ impl Replica {
         }
     }
 
-    fn write_changes(&mut self, old: &Document, new: &Document, revisions: Option<&revs::Plan>) -> Result<bool, Error> {
+    fn write_changes(&mut self, old: &Document, new: &Document, plan: &revs::Plan) -> Result<bool, Error> {
         let caret = self.caret.take();
         let caret = caret.as_ref();
         let d = &self.link.doc;
@@ -717,18 +713,16 @@ impl Replica {
         if rest_differs(old, new) {
             wrote |= write_split(&mut self.known, REST, &d.get_map(REST), &split(&rest_value(new)))?;
         }
-        if let Some(plan) = revisions {
-            let map = d.get_map(REVISIONS);
-            for &j in &plan.put {
-                if let Ok(json) = serde_json::to_string(&new.revisions[j]) {
-                    self.known.put(REVISIONS, &map, &plan.nums[j].to_string(), &json, None)?;
-                    wrote = true;
-                }
-            }
-            for n in &plan.gone {
-                self.known.delete(REVISIONS, &map, &n.to_string())?;
+        let map = d.get_map(REVISIONS);
+        for &j in &plan.put {
+            if let Ok(json) = serde_json::to_string(&new.revisions[j]) {
+                self.known.put(REVISIONS, &map, &plan.nums[j].to_string(), &json, None)?;
                 wrote = true;
             }
+        }
+        for n in &plan.gone {
+            self.known.delete(REVISIONS, &map, &n.to_string())?;
+            wrote = true;
         }
         if old.comments != new.comments {
             let map = d.get_map(COMMENTS);
@@ -803,7 +797,7 @@ impl Replica {
     /// numbers for revisions and handing the model its own. A failure leaves `doc` as it was.
     fn read_model(&mut self, doc: &mut Document, inbox: Inbox, notices: &mut Vec<Notice>) -> Result<Option<Vec<Option<u32>>>, Error> {
         let nums_before = self.nums.clone();
-        let mut view = if nums_before.is_empty() && doc.revisions.is_empty() { doc.clone() } else { revs::to_room(doc, &nums_before) };
+        let mut view = if nums_before.is_empty() && doc.revisions.is_empty() { doc.clone() } else { revs::to_room(doc, &nums_before).0 };
         let read = catch_unwind(AssertUnwindSafe(|| {
             self.read_inbox(&mut view, inbox, notices)?;
             let (model, mut dangling) = revs::to_model(&view, &self.nums);
@@ -830,7 +824,7 @@ impl Replica {
             }
         };
         self.top_num = self.top_num.into_iter().chain(self.nums.iter().copied()).max();
-        self.view = if self.nums.is_empty() { None } else { Some(revs::to_room(&model, &self.nums)) };
+        self.view = if self.nums.is_empty() { None } else { Some(revs::to_room(&model, &self.nums).0) };
         *doc = model;
         Ok((self.nums != nums_before).then(|| revs::shift(&nums_before, &self.nums)))
     }

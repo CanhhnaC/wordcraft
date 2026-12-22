@@ -29,11 +29,17 @@ fn next_in_lane(after: Option<u32>, lane: u32) -> u32 {
     }
 }
 
-/// `doc` with each reference to revision `i` made one to `nums[i]`; references to no revision go.
-pub(crate) fn to_room(doc: &Document, nums: &[u32]) -> Document {
+/// `doc` with each reference to revision `i` made one to `nums[i]`, and whether any went
+/// because the model has no revision `i` (pasted text can still name one that has gone).
+pub(crate) fn to_room(doc: &Document, nums: &[u32]) -> (Document, bool) {
     let mut d = doc.clone();
-    rewrite_doc_revisions(&mut d, &|i| nums.get(i as usize).copied());
-    d
+    let dangling = Cell::new(false);
+    rewrite_doc_revisions(&mut d, &|i| {
+        let n = nums.get(i as usize).copied();
+        dangling.set(dangling.get() || n.is_none());
+        n
+    });
+    (d, dangling.get())
 }
 
 /// `view` (references are numbers of the room) with each reference to number `nums[i]` made one to

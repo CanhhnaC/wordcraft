@@ -355,6 +355,8 @@ fn remap_blocks(blocks: &mut crate::Blocks, remap: &Remap<'_>) {
                     changed |= remap_object(obj, remap);
                 }
                 if changed {
+                    // A dropped reference can leave neighbouring runs alike.
+                    p.normalize();
                     p.touch();
                 }
             }

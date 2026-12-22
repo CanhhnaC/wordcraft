@@ -1578,3 +1578,22 @@ fn a_typist_in_a_nested_table_is_told_when_what_holds_it_is_removed() {
         }
     }
 }
+
+#[test]
+fn pasting_text_cut_before_its_revision_went_leaves_no_mark_of_it() {
+    let mut a = seed("start");
+    let mut b = join(&a);
+    run(&mut a, "review.trackChanges", json!({"value": true}));
+    run(&mut a, "text.insert", json!({"text": "tracked"}));
+    for _ in 0..3 {
+        run(&mut a, "caret.left", json!({"extend": true}));
+    }
+    run(&mut a, "edit.cut", json!({}));
+    run(&mut a, "review.acceptAll", json!({}));
+    run(&mut a, "review.trackChanges", json!({"value": false}));
+    run(&mut a, "edit.paste", json!({}));
+    exchange(&mut a, &mut b);
+    same_marks_everywhere(&[&a, &b], "paste after accept");
+    clean(&mut a);
+    clean(&mut b);
+}
