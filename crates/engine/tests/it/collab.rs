@@ -1459,6 +1459,26 @@ fn a_mark_whose_revision_is_gone_reads_the_same_live_and_on_a_fresh_join() {
 }
 
 #[test]
+fn a_mark_left_out_comes_back_when_undo_brings_its_revision_back_elsewhere() {
+    let mut a = seed("one\ntwo");
+    let mut b = join(&a);
+    run(&mut b, "review.trackChanges", json!({"value": true}));
+    run(&mut b, "text.insert", json!({"text": "xy"}));
+    pass(&mut b, &mut a);
+    // Typed in the other paragraph while the accept is on its way, so it names a revision that goes.
+    run(&mut b, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+    run(&mut b, "text.insert", json!({"text": "zz"}));
+    run(&mut a, "review.acceptAll", json!({}));
+    exchange(&mut a, &mut b);
+    same_marks_everywhere(&[&a, &b], "accepted");
+    run(&mut a, "edit.undo", json!({}));
+    exchange(&mut a, &mut b);
+    same_marks_everywhere(&[&a, &b], "accept undone");
+    clean(&mut a);
+    clean(&mut b);
+}
+
+#[test]
 fn a_table_two_people_brought_back_at_once_shows_once_and_stays_when_the_shown_one_goes() {
     let mut a = numbered_table(2, 2);
     let mut b = join(&a);
