@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use loro::cursor::{Cursor, Side};
 use loro::event::{Diff, DiffEvent};
 use loro::{
-    ContainerID, EventTriggerKind, ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig, StyleConfigMap, Subscription, TextDelta,
-    UndoItemMeta, UndoManager,
+    ContainerID, EventTriggerKind, ExpandType, ExportMode, ImportBlobOutcome, LoroDoc, LoroMap, LoroValue, StyleConfig, StyleConfigMap, Subscription,
+    TextDelta, UndoItemMeta, UndoManager,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -119,16 +119,34 @@ impl Link {
         &self.doc
     }
 
+    /// Imports what was queued, in one batch (one set of changes for the reader to turn into
+    /// model edits) whatever number of updates arrived. A batch is not all-or-nothing: an update
+    /// that fails leaves the others imported, and its error is returned. When the batch cannot
+    /// be tried or panics, the updates are imported one by one in the order they came, so a bad
+    /// one never keeps the rest out.
     fn import_queued(&self) -> Result<(), Error> {
         let queued = std::mem::take(&mut *lock(&self.queue));
+        if queued.len() > 1 {
+            if let Ok(Ok(detail)) = catch_unwind(AssertUnwindSafe(|| self.doc.import_batch_detailed(&queued)))
+                && detail.rollback_error.is_none()
+            {
+                return match detail.blobs.into_iter().find_map(|b| if let ImportBlobOutcome::Failed(e) = b { Some(e) } else { None }) {
+                    Some(e) => Err(Error::loro(e)),
+                    None => Ok(()),
+                };
+            }
+        }
+        let mut failed = None;
         for bytes in queued {
             match catch_unwind(AssertUnwindSafe(|| self.doc.import(&bytes))) {
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(Error::loro(e)),
+                Ok(Err(e)) => {
+                    failed.get_or_insert(Error::loro(e));
+                }
                 Err(_) => return Err(Error::Panic),
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -398,7 +416,7 @@ pub struct Replica {
     /// dropped its Redo after a step that changed nothing (a change would have dropped them).
     redo_dead: usize,
     /// The synced model with references to revisions as the room has them (see `revs`).
-    view: Document,
+    view: Option<Document>,
     /// The room's number of each revision of the synced model, rising.
     nums: Vec<u32>,
     /// The highest revision number seen.
@@ -470,7 +488,7 @@ impl Replica {
             popped,
             undo,
             redo_dead: 0,
-            view: Document::default(),
+            view: None,
             nums: Vec::new(),
             top_num: None,
             had_revisions: false,
@@ -485,7 +503,7 @@ impl Replica {
         let view = r.read_everything();
         r.had_revisions = !r.nums.is_empty();
         r.synced = if r.nums.is_empty() { view } else { revs::to_model(&view, &r.nums) };
-        r.view = if r.nums.is_empty() { r.synced.clone() } else { revs::to_room(&r.synced, &r.nums) };
+        r.view = if r.nums.is_empty() { None } else { Some(revs::to_room(&r.synced, &r.nums)) };
         r
     }
 
@@ -534,7 +552,9 @@ impl Replica {
         let mut n = (*self.synced.numbering).clone();
         n.lane = lane;
         self.synced.numbering = Arc::new(n.clone());
-        self.view.numbering = Arc::new(n);
+        if let Some(v) = self.view.as_mut() {
+            v.numbering = Arc::new(n);
+        }
     }
 
     /// The model as of the last sync.
@@ -567,20 +587,20 @@ impl Replica {
         } else {
             Some(revs::plan(&self.synced.revisions, &self.nums, &doc.revisions, revs::lane_of(self.link.peer()), self.top_num))
         };
-        let view = match &plan {
-            Some(p) => revs::to_room(doc, &p.nums),
-            None => doc.clone(),
+        let view = plan.as_ref().map(|p| revs::to_room(doc, &p.nums));
+        let (old, took_synced) = match self.view.take() {
+            Some(v) => (v, false),
+            None => (std::mem::take(&mut self.synced), true),
         };
-        let old = std::mem::take(&mut self.view);
-        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, &view, plan.as_ref())));
+        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, view.as_ref().unwrap_or(doc), plan.as_ref())));
         let wrote = match result {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => {
-                self.view = old;
+                self.restore(old, took_synced);
                 return Err(e);
             }
             Err(_) => {
-                self.view = old;
+                self.restore(old, took_synced);
                 return Err(Error::Panic);
             }
         };
@@ -596,6 +616,14 @@ impl Replica {
             self.nums = p.nums;
         }
         Ok(wrote)
+    }
+
+    fn restore(&mut self, old: Document, was_synced: bool) {
+        if was_synced {
+            self.synced = old;
+        } else {
+            self.view = Some(old);
+        }
     }
 
     fn write_changes(&mut self, old: &Document, new: &Document, revisions: Option<&revs::Plan>) -> Result<bool, Error> {
@@ -751,7 +779,7 @@ impl Replica {
         self.top_num = self.top_num.into_iter().chain(self.nums.iter().copied()).max();
         self.had_revisions |= !self.nums.is_empty();
         let model = if !self.had_revisions { view } else { revs::to_model(&view, &self.nums) };
-        self.view = if self.nums.is_empty() { model.clone() } else { revs::to_room(&model, &self.nums) };
+        self.view = if self.nums.is_empty() { None } else { Some(revs::to_room(&model, &self.nums)) };
         *doc = model;
         Ok((self.nums != nums_before).then(|| revs::shift(&nums_before, &self.nums)))
     }

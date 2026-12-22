@@ -137,3 +137,25 @@ fn a_room_from_a_newer_schema_is_refused() {
     fresh.receive(&newer.export(ExportMode::Snapshot).unwrap());
     assert!(matches!(Replica::join(fresh), Err(Error::Schema(99))));
 }
+
+#[test]
+fn a_bad_update_among_several_queued_keeps_the_good_ones_in_order() {
+    let mut a = Peer::seed(Document::from_text("Hello"));
+    let mut victim = Peer::join(&a);
+    let mut sent = Vec::new();
+    for word in ["one ", "two ", "three "] {
+        a.edit(|d| {
+            let _ = d.insert_text(&Pos::body(0, 0), word, &CharProps::default());
+        });
+        sent.push(a.take());
+    }
+    let link = victim.r.link();
+    link.receive(&sent[0]);
+    link.receive(b"this is not an update");
+    link.receive(&sent[1]);
+    link.receive(&sent[2]);
+    assert!(victim.r.apply(&mut victim.doc, &mut []).is_err(), "the bad update is reported");
+    victim.r.apply(&mut victim.doc, &mut []).unwrap();
+    assert!(victim.doc.same_content(&a.doc), "the good updates all arrived");
+    victim.r.check(&victim.doc).unwrap();
+}

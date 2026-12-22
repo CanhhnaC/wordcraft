@@ -445,7 +445,8 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
         None => (0..nc).map(|_| w.fresh_id()).collect(),
     };
     reconcile(&cols_l, &new_cols)?;
-    for (g, c) in new_cols.iter().enumerate() {
+    let widths_changed = old_t.is_none_or(|o| o.grid != new.grid) || old_shape.cols != new_cols;
+    for (g, c) in new_cols.iter().enumerate().filter(|_| widths_changed) {
         let json = new
             .grid
             .get(g)
