@@ -250,7 +250,7 @@ impl Story {
                 Block::Table(_) => {
                     ids.get(toks.start).cloned().flatten().and_then(|id| shapes.remove(&id)).map(|s| Ids::Table(Box::new(s))).unwrap_or_default()
                 }
-                Block::Para(_) if flat.unshown.iter().any(|u| u.0 == toks.start) => {
+                Block::Para(_) if flat.unshown.binary_search_by_key(&toks.start, |u| u.0).is_ok() => {
                     ids[toks.start].as_deref().map(|id| Ids::Table(Box::new(TableShape::unshown(id)))).unwrap_or_default()
                 }
                 Block::Para(_) => {
