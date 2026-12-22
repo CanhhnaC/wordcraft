@@ -311,3 +311,56 @@ fn a_table_over_the_cell_limit_is_cut_on_read_and_what_it_hides_survives_a_write
     honest.r.apply(&mut honest.doc, &mut []).unwrap();
     honest.r.check(&honest.doc).unwrap();
 }
+
+#[test]
+fn ids_the_room_never_makes_are_not_read_into_root_names() {
+    for bad in ["a/b", "a\0b", "a:b", "A.1", "1.", ""] {
+        for which in ["row", "column", "table"] {
+            let (mut honest, evil, table, _) = one_cell_room();
+            let list = |name: &str| evil.get_movable_list(format!("{name}:{table}").as_str());
+            let first = |name: &str| list(name).get(0).unwrap().into_value().unwrap().into_string().unwrap().to_string();
+            let cell_entry = |t: &str, r: &str, c: &str| {
+                evil.get_map(format!("tbl:{t}").as_str()).insert(&format!("c:{r}:{c}|~end"), entry_of(serde_json::to_string(c).unwrap())).unwrap();
+            };
+            match which {
+                "row" => {
+                    cell_entry(&table, bad, &first("cols"));
+                    list("rows").insert(0, bad).unwrap();
+                }
+                "column" => {
+                    cell_entry(&table, &first("rows"), bad);
+                    list("cols").insert(0, bad).unwrap();
+                }
+                _ => {
+                    // A table under an id no root can be named with cannot be given content at all.
+                    if !bad.contains(['/', '\0']) {
+                        for name in ["rows", "cols"] {
+                            evil.get_movable_list(format!("{name}:{bad}").as_str()).insert(0, "a.1").unwrap();
+                        }
+                        cell_entry(bad, "a.1", "a.1");
+                    }
+                    place(&evil, "body", bad, 1);
+                }
+            }
+            assert_eq!(tables_shown(&mut honest, &evil), 1, "{which} {bad:?}");
+            // Type in every paragraph of every cell: each write names that cell's root.
+            honest.edit(|d| {
+                for b in 0..d.body.len() {
+                    let cells: Vec<(u32, u32)> = match &*d.body[b] {
+                        Block::Table(t) => {
+                            t.rows.iter().enumerate().flat_map(|(r, row)| (0..row.cells.len()).map(move |c| (r as u32, c as u32))).collect()
+                        }
+                        Block::Para(_) => Vec::new(),
+                    };
+                    for (r, c) in cells {
+                        let pos = Pos::new(StoryRef::Body, Path(vec![b as u32, r, c, 0]), 0);
+                        d.insert_text(&pos, "typed", &CharProps::default()).unwrap();
+                    }
+                }
+            });
+            evil.import(&honest.take()).unwrap_or_else(|e| panic!("{which} {bad:?}: another copy refuses the change: {e}"));
+            let newcomer = Peer::join(&honest);
+            assert!(newcomer.doc.same_content(&honest.doc), "{which} {bad:?}");
+        }
+    }
+}

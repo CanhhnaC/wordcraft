@@ -17,7 +17,7 @@ use serde_json::Value;
 use wordcraft_doc::{Block, Blocks, CharProps, InlineObject, ParaProps, Paragraph, Run, SectionProps, Table};
 
 use crate::schema::{BREAK, K_BREAK, K_OBJECT, K_SECTION, K_TABLE, P_CHAR, P_MARK, P_PARA, PLACEHOLDER};
-use crate::table::TableShape;
+use crate::table::{self, TableShape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tok {
@@ -150,6 +150,10 @@ fn flatten_para<'a>(p: &'a Paragraph, f: &mut Flat<'a>) {
     f.attrs.push(Arc::new(a));
 }
 
+fn table_attr<S: BuildHasher>(attrs: Option<&HashMap<String, LoroValue, S>>) -> Option<String> {
+    text_attr(attrs, K_TABLE).filter(|id| table::valid_id(id))
+}
+
 /// The tokens a slice of a story's text holds, with each token's table or object id.
 pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
     let mut toks = Vec::new();
@@ -158,7 +162,7 @@ pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
         let TextDelta::Insert { insert, attributes } = d else { continue };
         let a = attributes.as_ref();
         let brk = a.is_some_and(|a| a.contains_key(K_BREAK));
-        let table = text_attr(a, K_TABLE);
+        let table = table_attr(a);
         let object = text_attr(a, K_OBJECT);
         for c in insert.chars() {
             let (t, id) = if brk && c == BREAK {
@@ -256,7 +260,7 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
         let TextDelta::Insert { insert, attributes } = d else { continue };
         let a = attributes.as_ref();
         let brk = a.is_some_and(|a| a.contains_key(K_BREAK));
-        let table = text_attr(a, K_TABLE);
+        let table = table_attr(a);
         let object_id = text_attr(a, K_OBJECT);
         let object = object_id.as_deref().and_then(|id| look.object(id));
         let mut props: Option<CharProps> = None;

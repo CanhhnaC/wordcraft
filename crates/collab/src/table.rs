@@ -57,13 +57,22 @@ pub(crate) fn cell_root(t: &str, r: &str, c: &str) -> String {
     format!("cell:{t}:{r}:{c}")
 }
 
+/// Whether `id` has the form `Writer::fresh_id` gives. Ids are parts of root names, so one of any
+/// other form (a peer can write what it likes) is not read.
+pub(crate) fn valid_id(id: &str) -> bool {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    id.split_once('.')
+        .is_some_and(|(peer, n)| !peer.is_empty() && peer.bytes().all(hex) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The table a root container belongs to, by its name.
 pub(crate) fn table_of_root(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("tbl:").or_else(|| name.strip_prefix("rows:")).or_else(|| name.strip_prefix("cols:"));
-    if let Some(t) = rest {
-        return Some(t);
-    }
-    name.strip_prefix("cell:")?.split(':').next()
+    let t = match rest {
+        Some(t) => t,
+        None => name.strip_prefix("cell:")?.split(':').next()?,
+    };
+    Some(t).filter(|t| valid_id(t))
 }
 
 pub(crate) fn is_cell_root(name: &str) -> bool {
@@ -152,7 +161,7 @@ fn list_ids(l: &LoroMovableList) -> Vec<String> {
 
 fn dedupe(ids: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    ids.into_iter().filter(|s| !s.is_empty() && seen.insert(s.clone())).collect()
+    ids.into_iter().filter(|s| valid_id(s) && seen.insert(s.clone())).collect()
 }
 
 /// Makes the list hold `new` where it held `old`, deleting, inserting and moving as little as it
@@ -165,7 +174,7 @@ fn reconcile(l: &LoroMovableList, old: &[&str], new: &[String]) -> Result<(), Er
     let again: Vec<bool> = cur.iter().map(|id| !seen.insert(id.clone())).collect();
     for i in (0..cur.len()).rev() {
         let id = cur[i].as_str();
-        if again[i] || id.is_empty() || (had.contains(id) && !want.contains(id)) {
+        if again[i] || !valid_id(id) || (had.contains(id) && !want.contains(id)) {
             l.delete(i, 1).map_err(Error::loro)?;
             cur.remove(i);
         }
@@ -658,6 +667,7 @@ pub(crate) fn roots_of(d: &LoroDoc, id: &str) -> Vec<String> {
     for k in entries::all(&map).keys() {
         if let Some(owner) = k.split('|').next()
             && let Some(rest) = owner.strip_prefix("c:")
+            && rest.split_once(':').is_some_and(|(r, c)| valid_id(r) && valid_id(c))
         {
             out.insert(format!("cell:{id}:{rest}"));
         }

@@ -1298,6 +1298,7 @@ impl Replica {
             for seg in d.get_text(root.as_str()).to_delta() {
                 let TextDelta::Insert { attributes: Some(a), .. } = seg else { continue };
                 if let Some(LoroValue::String(id)) = a.get(K_TABLE)
+                    && table::valid_id(id)
                     && tables.insert(id.to_string())
                 {
                     todo.extend(table::roots_of(&d, id));
