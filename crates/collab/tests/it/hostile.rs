@@ -3,7 +3,7 @@
 
 use wordcraft_collab::loro::{ExpandType, ExportMode, LoroDoc, LoroMap, LoroValue, StyleConfig};
 use wordcraft_collab::{Error, Link, Replica};
-use wordcraft_doc::{CharProps, Document, Pos};
+use wordcraft_doc::{CharProps, Document, Pos, Revision};
 
 use crate::converge::Rng;
 use crate::sync::Peer;
@@ -158,4 +158,38 @@ fn a_bad_update_among_several_queued_keeps_the_good_ones_in_order() {
     victim.r.apply(&mut victim.doc, &mut []).unwrap();
     assert!(victim.doc.same_content(&a.doc), "the good updates all arrived");
     victim.r.check(&victim.doc).unwrap();
+}
+
+/// A hostile peer's copy of `honest`'s room, to write anything into.
+fn peer_of(honest: &Peer) -> LoroDoc {
+    let evil = LoroDoc::new();
+    evil.config_default_text_style(Some(StyleConfig { expand: ExpandType::None }));
+    evil.import(&honest.r.link().snapshot().unwrap()).unwrap();
+    evil
+}
+
+fn entry_of(json: String) -> LoroValue {
+    LoroValue::Map(vec![("j".to_string(), LoroValue::from(json)), ("b".to_string(), LoroValue::I64(0))].into())
+}
+
+#[test]
+fn a_revision_numbered_anywhere_costs_only_its_entry() {
+    for number in [200_000_000u32, u32::MAX - 1, u32::MAX] {
+        let mut honest = Peer::seed(Document::from_text("Hello"));
+        let evil = peer_of(&honest);
+        let seen = evil.oplog_vv();
+        let json = serde_json::to_string(&Revision { author: "them".into(), ..Revision::default() }).unwrap();
+        evil.get_map("revisions").insert(&number.to_string(), entry_of(json)).unwrap();
+        evil.commit();
+        honest.receive(&evil.export(ExportMode::updates(&seen)).unwrap());
+        let newcomer = Peer::join(&honest);
+        assert!(honest.doc.same_content(&newcomer.doc), "{number}");
+        honest.edit(|d| {
+            d.revisions.push(Revision { author: "me".into(), ..Revision::default() });
+            let ins = Some(d.revisions.len() as u32 - 1);
+            d.insert_text(&Pos::body(0, 0), "tracked ", &CharProps { ins, ..CharProps::default() }).unwrap();
+        });
+        let newcomer = Peer::join(&honest);
+        assert!(honest.doc.same_content(&newcomer.doc), "{number}: a tracked change made after it");
+    }
 }

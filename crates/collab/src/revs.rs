@@ -9,6 +9,9 @@ use wordcraft_doc::{Document, ID_LANES, IdLane, Revision};
 
 use crate::table::align;
 
+/// The highest number read from the room: what is above leaves no room to number the next.
+pub(crate) const MAX_NUMBER: u32 = u32::MAX / 2;
+
 pub(crate) fn lane_of(peer: u64) -> u32 {
     IdLane::of_peer(peer).0.unwrap_or(0)
 }
@@ -27,8 +30,7 @@ fn next_in_lane(after: Option<u32>, lane: u32) -> u32 {
 /// `doc` with each reference to revision `i` made one to `nums[i]`; references to no revision go.
 pub(crate) fn to_room(doc: &Document, nums: &[u32]) -> Document {
     let mut d = doc.clone();
-    let remap: Vec<Option<u32>> = nums.iter().map(|&n| Some(n)).collect();
-    rewrite_doc_revisions(&mut d, &remap);
+    rewrite_doc_revisions(&mut d, &|i| nums.get(i as usize).copied());
     d
 }
 
@@ -36,17 +38,13 @@ pub(crate) fn to_room(doc: &Document, nums: &[u32]) -> Document {
 /// revision `i`; references to a number no revision has go.
 pub(crate) fn to_model(view: &Document, nums: &[u32]) -> Document {
     let mut d = view.clone();
-    let mut remap: Vec<Option<u32>> = vec![None; nums.iter().max().map_or(0, |m| *m as usize + 1)];
-    for (i, &n) in nums.iter().enumerate() {
-        remap[n as usize] = Some(i as u32);
-    }
-    rewrite_doc_revisions(&mut d, &remap);
+    rewrite_doc_revisions(&mut d, &|n| nums.binary_search(&n).ok().map(|i| i as u32));
     d
 }
 
 /// Where each revision of the list numbered `before` is in the list numbered `after`.
 pub(crate) fn shift(before: &[u32], after: &[u32]) -> Vec<Option<u32>> {
-    before.iter().map(|b| after.iter().position(|a| a == b).map(|i| i as u32)).collect()
+    before.iter().map(|b| after.binary_search(b).ok().map(|i| i as u32)).collect()
 }
 
 pub(crate) struct Plan {
@@ -86,6 +84,6 @@ pub(crate) fn plan(old: &[Revision], old_nums: &[u32], new: &[Revision], lane: u
             }
         }
     }
-    let gone = old_nums.iter().copied().filter(|n| !nums.contains(n)).collect();
+    let gone = old_nums.iter().copied().filter(|n| nums.binary_search(n).is_err()).collect();
     Plan { nums, put, gone }
 }

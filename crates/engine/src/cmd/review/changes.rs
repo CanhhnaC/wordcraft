@@ -506,7 +506,7 @@ fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
     }
     doc.revisions = kept;
     if needs_rewrite {
-        rewrite_doc_revisions(doc, &remap);
+        rewrite_doc_revisions(doc, &|i| remap.get(i as usize).copied().flatten());
     }
 }
 

@@ -1073,7 +1073,7 @@ impl Replica {
     fn revision_entries(&self) -> (Vec<Revision>, Vec<u32>) {
         let mut all: Vec<(u32, Revision)> = entries::all(&self.link.doc.get_map(REVISIONS))
             .into_iter()
-            .filter_map(|(k, e)| Some((k.parse::<u32>().ok()?, entries::parse::<Revision>(&e.json)?)))
+            .filter_map(|(k, e)| Some((k.parse::<u32>().ok().filter(|n| *n <= revs::MAX_NUMBER)?, entries::parse::<Revision>(&e.json)?)))
             .collect();
         all.sort_by_key(|(n, _)| *n);
         all.into_iter().map(|(n, r)| (r, n)).unzip()

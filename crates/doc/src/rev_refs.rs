@@ -4,13 +4,12 @@
 
 use crate::{InlineObject, Paragraph};
 
-fn lookup_rev(idx: u32, remap: &[Option<u32>]) -> Option<u32> {
-    remap.get(idx as usize).copied().flatten()
-}
+/// Where a reference points after a rewrite; `None` drops the tracked change that holds it.
+pub type Remap<'a> = dyn Fn(u32) -> Option<u32> + 'a;
 
-fn remap_opt_rev(slot: &mut Option<u32>, remap: &[Option<u32>]) -> bool {
+fn remap_opt_rev(slot: &mut Option<u32>, remap: &Remap<'_>) -> bool {
     let Some(old) = *slot else { return false };
-    let next = lookup_rev(old, remap);
+    let next = remap(old);
     if next != *slot {
         *slot = next;
         true
@@ -19,9 +18,9 @@ fn remap_opt_rev(slot: &mut Option<u32>, remap: &[Option<u32>]) -> bool {
     }
 }
 
-fn step_prop_change<'a, T>(slot: &'a mut Option<Box<crate::props::PropChange<T>>>, remap: &[Option<u32>], changed: &mut bool) -> Option<&'a mut T> {
+fn step_prop_change<'a, T>(slot: &'a mut Option<Box<crate::props::PropChange<T>>>, remap: &Remap<'_>, changed: &mut bool) -> Option<&'a mut T> {
     let old = slot.as_ref()?.rev;
-    let Some(new) = lookup_rev(old, remap) else {
+    let Some(new) = remap(old) else {
         *slot = None;
         *changed = true;
         return None;
@@ -50,7 +49,7 @@ fn collect_char(mut c: &crate::CharProps, f: &mut impl FnMut(u32) -> bool) {
     }
 }
 
-fn remap_char(mut c: &mut crate::CharProps, remap: &[Option<u32>]) -> bool {
+fn remap_char(mut c: &mut crate::CharProps, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     loop {
         changed |= remap_opt_rev(&mut c.ins, remap);
@@ -74,11 +73,11 @@ fn collect_para_props(mut p: &crate::ParaProps, f: &mut impl FnMut(u32) -> bool)
     }
 }
 
-fn remap_para_props(mut p: &mut crate::ParaProps, remap: &[Option<u32>]) -> bool {
+fn remap_para_props(mut p: &mut crate::ParaProps, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     loop {
         if let Some(old) = p.num_change.as_deref().map(|nc| nc.rev) {
-            match lookup_rev(old, remap) {
+            match remap(old) {
                 Some(new) => {
                     if let Some(nc) = p.num_change.as_deref_mut()
                         && nc.rev != new
@@ -108,7 +107,7 @@ fn collect_section(mut s: &crate::SectionProps, f: &mut impl FnMut(u32) -> bool)
     }
 }
 
-fn remap_section(mut s: &mut crate::SectionProps, remap: &[Option<u32>]) -> bool {
+fn remap_section(mut s: &mut crate::SectionProps, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     while let Some(old) = step_prop_change(&mut s.fmt_change, remap, &mut changed) {
         s = old;
@@ -125,7 +124,7 @@ fn collect_table_props(mut t: &crate::props::TableProps, f: &mut impl FnMut(u32)
     }
 }
 
-fn remap_table_props(mut t: &mut crate::props::TableProps, remap: &[Option<u32>]) -> bool {
+fn remap_table_props(mut t: &mut crate::props::TableProps, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     while let Some(old) = step_prop_change(&mut t.fmt_change, remap, &mut changed) {
         t = old;
@@ -146,7 +145,7 @@ fn collect_row_props(mut r: &crate::props::RowProps, f: &mut impl FnMut(u32) -> 
     }
 }
 
-fn remap_row_props(mut r: &mut crate::props::RowProps, remap: &[Option<u32>]) -> bool {
+fn remap_row_props(mut r: &mut crate::props::RowProps, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     loop {
         if let Some(ex) = r.exceptions.as_deref_mut() {
@@ -171,11 +170,11 @@ fn collect_cell_props(mut c: &crate::props::CellProps, f: &mut impl FnMut(u32) -
     }
 }
 
-fn remap_cell_props(mut c: &mut crate::props::CellProps, remap: &[Option<u32>]) -> bool {
+fn remap_cell_props(mut c: &mut crate::props::CellProps, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     loop {
         if let Some(m) = c.merge_change {
-            let next = lookup_rev(m.rev, remap).map(|rev| crate::props::CellMergeChange { rev, ..m });
+            let next = remap(m.rev).map(|rev| crate::props::CellMergeChange { rev, ..m });
             if next != c.merge_change {
                 c.merge_change = next;
                 changed = true;
@@ -222,7 +221,7 @@ fn collect_object(obj: &InlineObject, f: &mut impl FnMut(u32) -> bool) {
     }
 }
 
-fn remap_leaf_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
+fn remap_leaf_object(obj: &mut InlineObject, remap: &Remap<'_>) -> bool {
     match obj {
         InlineObject::Ruby { props, .. } => remap_char(props, remap),
         InlineObject::ControlStart { control } => control.run_props.as_mut().is_some_and(|rp| remap_char(rp, remap)),
@@ -230,7 +229,7 @@ fn remap_leaf_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
     }
 }
 
-fn remap_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
+fn remap_object(obj: &mut InlineObject, remap: &Remap<'_>) -> bool {
     let InlineObject::Group { children, .. } = obj else {
         return remap_leaf_object(obj, remap);
     };
@@ -262,7 +261,7 @@ fn collect_controls(wrap: &crate::ControlWrap, f: &mut impl FnMut(u32) -> bool) 
     }
 }
 
-fn remap_controls(wrap: &mut crate::ControlWrap, remap: &[Option<u32>]) -> bool {
+fn remap_controls(wrap: &mut crate::ControlWrap, remap: &Remap<'_>) -> bool {
     let mut changed = false;
     for c in &mut wrap.open {
         if let Some(rp) = &mut c.run_props {
@@ -324,10 +323,10 @@ fn collect_blocks(blocks: &crate::Blocks, f: &mut impl FnMut(u32) -> bool) {
     }
 }
 
-fn block_needs_rewrite(block: &crate::Block, remap: &[Option<u32>]) -> bool {
+fn block_needs_rewrite(block: &crate::Block, remap: &Remap<'_>) -> bool {
     let mut needs = false;
     collect_block(block, &mut |idx| {
-        let next = lookup_rev(idx, remap);
+        let next = remap(idx);
         if next != Some(idx) {
             needs = true;
         }
@@ -336,7 +335,7 @@ fn block_needs_rewrite(block: &crate::Block, remap: &[Option<u32>]) -> bool {
     needs
 }
 
-fn remap_blocks(blocks: &mut crate::Blocks, remap: &[Option<u32>]) {
+fn remap_blocks(blocks: &mut crate::Blocks, remap: &Remap<'_>) {
     let mut stack: Vec<&mut std::sync::Arc<crate::Block>> = blocks.iter_mut().collect();
     while let Some(arc_b) = stack.pop() {
         if !block_needs_rewrite(arc_b, remap) {
@@ -403,10 +402,10 @@ fn collect_styles(styles: &crate::styles::StyleSheet, f: &mut impl FnMut(u32) ->
     }
 }
 
-fn remap_styles(styles: &mut std::sync::Arc<crate::styles::StyleSheet>, remap: &[Option<u32>]) {
+fn remap_styles(styles: &mut std::sync::Arc<crate::styles::StyleSheet>, remap: &Remap<'_>) {
     let mut needs = false;
     collect_styles(styles, &mut |idx| {
-        let next = lookup_rev(idx, remap);
+        let next = remap(idx);
         if next != Some(idx) {
             needs = true;
         }
@@ -454,10 +453,10 @@ fn collect_numbering(numbering: &crate::numbering::Numbering, f: &mut impl FnMut
     }
 }
 
-fn remap_numbering(numbering: &mut std::sync::Arc<crate::numbering::Numbering>, remap: &[Option<u32>]) {
+fn remap_numbering(numbering: &mut std::sync::Arc<crate::numbering::Numbering>, remap: &Remap<'_>) {
     let mut needs = false;
     collect_numbering(numbering, &mut |idx| {
-        let next = lookup_rev(idx, remap);
+        let next = remap(idx);
         if next != Some(idx) {
             needs = true;
         }
@@ -497,7 +496,7 @@ pub fn collect_doc_revisions(doc: &crate::Document, f: &mut impl FnMut(u32) -> b
     collect_numbering(&doc.numbering, f);
 }
 
-pub fn rewrite_doc_revisions(doc: &mut crate::Document, remap: &[Option<u32>]) {
+pub fn rewrite_doc_revisions(doc: &mut crate::Document, remap: &Remap<'_>) {
     remap_blocks(&mut doc.body, remap);
     remap_section(&mut doc.last_section, remap);
     for part in doc.parts.values_mut() {
