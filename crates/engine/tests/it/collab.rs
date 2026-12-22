@@ -1335,3 +1335,35 @@ fn two_people_starting_a_list_at_once_get_lists_of_their_own() {
     clean(&mut a);
     clean(&mut b);
 }
+
+/// The path of the first cell text of a table made in cell (1, 1) of the body's table.
+fn in_nested(s: &mut Session, r: u32, c: u32) {
+    let t = table_block(s).expect("a table") as u32;
+    let path = wordcraft_doc::Path(vec![t, 1, 1, 0, r, c, 0]);
+    run(s, "caret.set", json!({"pos": Pos::new(StoryRef::Body, path, 0)}));
+}
+
+#[test]
+fn typing_in_a_table_nested_while_others_are_in_the_room_reaches_them_and_stays() {
+    let mut a = seed("start");
+    run(&mut a, "insert.table", json!({"rows": 2, "cols": 2}));
+    let mut b = join(&a);
+    in_cell(&mut a, 1, 1);
+    run(&mut a, "insert.table", json!({"rows": 2, "cols": 2}));
+    pass(&mut a, &mut b);
+    in_nested(&mut a, 1, 1);
+    run(&mut a, "text.insert", json!({"text": "from a"}));
+    pass(&mut a, &mut b);
+    assert!(format!("{:?}", b.doc.body).to_lowercase().contains("from a"), "the other person sees it");
+    in_nested(&mut b, 0, 0);
+    run(&mut b, "text.insert", json!({"text": "from b"}));
+    pass(&mut b, &mut a);
+    let fresh = join(&a);
+    for s in [&a, &b, &fresh] {
+        let all = format!("{:?}", s.doc.body).to_lowercase();
+        assert!(all.contains("from a") && all.contains("from b"), "{all}");
+    }
+    assert!(a.doc.same_content(&b.doc) && a.doc.same_content(&fresh.doc));
+    clean(&mut a);
+    clean(&mut b);
+}

@@ -851,15 +851,21 @@ impl Replica {
             }
         }
         let mut lost = false;
+        let tables = dirty.keys().map(String::as_str).chain(cells.keys().filter_map(|root| table::table_of_root(root))).collect();
+        let places = table::Places::of(&self.stories, tables, cells.keys().map(String::as_str).collect());
+        // Outer tables first: reading one reads what is nested in it.
         let mut order: Vec<&String> = dirty.keys().collect();
-        order.sort_by_key(|t| table::find_in(&self.stories, t).map_or(usize::MAX, |p| p.hops.len()));
+        order.sort_by_key(|t| places.at_table.get(t.as_str()).map_or(usize::MAX, |p| p.hops.len()));
         for t in order {
             if look.fresh.borrow().contains(t.as_str()) {
                 continue;
             }
-            let Some(path) = table::find_in(&self.stories, t) else { continue };
-            let Some((story, blocks)) = table::descend(&mut self.stories, doc, &path) else { continue };
+            let Some(path) = places.at_table.get(t.as_str()) else { continue };
+            let Some((story, blocks)) = table::descend(&mut self.stories, doc, path) else { continue };
             let b = path.block;
+            if !story.ids.get(b).is_some_and(|i| i.holds(t)) {
+                continue;
+            }
             let Some((fresh_table, shape)) = table::read(d, look, t) else { continue };
             look.fresh.borrow_mut().insert(t.clone());
             let mut gone = Vec::new();
@@ -875,14 +881,19 @@ impl Replica {
             }
             story.ids[b] = Ids::Table(Box::new(shape));
         }
-        for (root, changes) in cells {
+        // Innermost cells first: a change in a cell moves the blocks under it, not those above.
+        let mut order: Vec<(&String, &Changes)> = cells.iter().collect();
+        order.sort_by_key(|(root, _)| std::cmp::Reverse(places.at_cell.get(root.as_str()).map_or(0, |(_, hops)| hops.len())));
+        for (root, changes) in order {
             let Some(t) = table::table_of_root(root) else { continue };
             if look.fresh.borrow().contains(t) {
                 continue;
             }
-            let Some(path) = table::find_in(&self.stories, t) else { continue };
-            let Some(hops) = table::cell_hops(&self.stories, &path, root) else { continue };
-            let Some((story, blocks)) = table::descend_hops(&mut self.stories, doc, path.story, &hops) else { continue };
+            let Some((top, hops)) = places.at_cell.get(root.as_str()) else { continue };
+            let Some((story, blocks)) = table::descend_hops(&mut self.stories, doc, *top, hops) else { continue };
+            if story.root != *root {
+                continue;
+            }
             let text = d.get_text(root.as_str());
             if text.len_unicode() > self.story_limit {
                 return Err(Error::TooBig);

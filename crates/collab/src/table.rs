@@ -88,12 +88,6 @@ pub(crate) struct TableShape {
     pub id: String,
     pub cols: Vec<String>,
     pub rows: Vec<RowShape>,
-    /// Some cell holds a table.
-    pub nested: bool,
-}
-
-pub(crate) fn nested(rows: &[RowShape]) -> bool {
-    rows.iter().any(|r| r.cells.iter().any(|c| c.story.ids.iter().any(|i| matches!(i, Ids::Table(_)))))
 }
 
 impl TableShape {
@@ -368,7 +362,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
     let cols_l = d.get_movable_list(cols_root(id).as_str());
     let (old_t, mut old_shape) = match old {
         Some((t, s)) => (Some(t), s),
-        None => (None, TableShape { id: id.to_string(), cols: Vec::new(), rows: Vec::new(), nested: false }),
+        None => (None, TableShape { id: id.to_string(), cols: Vec::new(), rows: Vec::new() }),
     };
     let old_rows: Vec<&Row> = old_t.map(|t| t.rows.iter().collect()).unwrap_or_default();
     let new_rows: Vec<&Row> = new.rows.iter().collect();
@@ -537,8 +531,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
         }
         shape_rows.push(RowShape { id: rid, cells });
     }
-    let nested = nested(&shape_rows);
-    Ok(TableShape { id: id.to_string(), cols: new_cols, rows: shape_rows, nested })
+    Ok(TableShape { id: id.to_string(), cols: new_cols, rows: shape_rows })
 }
 
 /// The table `id` as the room holds it now, with the ids its blocks are matched to, or `None`
@@ -635,8 +628,7 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
         rows.push(Row { props: row_props, cells, controls: row_controls });
         shape_rows.push(RowShape { id: rid.clone(), cells: shapes });
     }
-    let nested = nested(&shape_rows);
-    Some((Table { props, grid, rows, controls }, TableShape { id: id.to_string(), cols, rows: shape_rows, nested }))
+    Some((Table { props, grid, rows, controls }, TableShape { id: id.to_string(), cols, rows: shape_rows }))
 }
 
 /// The text roots of the cells table `id` has entries for.
@@ -661,60 +653,45 @@ pub(crate) struct TablePath {
     pub block: usize,
 }
 
-fn find(story: &Story, id: &str, hops: &mut Vec<(usize, usize, usize)>) -> Option<usize> {
-    for (b, ids) in story.ids.iter().enumerate() {
-        if let Ids::Table(sh) = ids
-            && sh.id == id
-        {
-            return Some(b);
+/// A cell, as the hops down to it from its top story.
+pub(crate) type CellPath = (StoryRef, Vec<(usize, usize, usize)>);
+
+/// Where the tables of `tables` and the cells of `cells` (by text root) are now, in one walk.
+#[derive(Default)]
+pub(crate) struct Places<'a> {
+    tables: HashSet<&'a str>,
+    cells: HashSet<&'a str>,
+    pub at_table: HashMap<String, TablePath>,
+    pub at_cell: HashMap<String, CellPath>,
+}
+
+impl<'a> Places<'a> {
+    pub(crate) fn of(stories: &BTreeMap<StoryRef, Story>, tables: HashSet<&'a str>, cells: HashSet<&'a str>) -> Places<'a> {
+        let mut places = Places { tables, cells, ..Places::default() };
+        for (key, story) in stories {
+            places.walk(*key, story, &mut Vec::new());
         }
+        places
     }
-    for (b, ids) in story.ids.iter().enumerate() {
-        if let Ids::Table(sh) = ids
-            && sh.nested
-        {
+
+    fn walk(&mut self, top: StoryRef, story: &Story, hops: &mut Vec<(usize, usize, usize)>) {
+        for (b, ids) in story.ids.iter().enumerate() {
+            let Ids::Table(sh) = ids else { continue };
+            if self.tables.contains(sh.id.as_str()) {
+                self.at_table.entry(sh.id.clone()).or_insert_with(|| TablePath { story: top, hops: hops.clone(), block: b });
+            }
             for (r, row) in sh.rows.iter().enumerate() {
                 for (c, cell) in row.cells.iter().enumerate() {
                     hops.push((b, r, c));
-                    if let Some(x) = find(&cell.story, id, hops) {
-                        return Some(x);
+                    if self.cells.contains(cell.story.root.as_str()) {
+                        self.at_cell.insert(cell.story.root.clone(), (top, hops.clone()));
                     }
+                    self.walk(top, &cell.story, hops);
                     hops.pop();
                 }
             }
         }
     }
-    None
-}
-
-pub(crate) fn find_in(stories: &BTreeMap<StoryRef, Story>, id: &str) -> Option<TablePath> {
-    for (key, story) in stories {
-        let mut hops = Vec::new();
-        if let Some(block) = find(story, id, &mut hops) {
-            return Some(TablePath { story: *key, hops, block });
-        }
-    }
-    None
-}
-
-/// The hops from the top story down to the cell of `root` in the table at `path`.
-pub(crate) fn cell_hops(stories: &BTreeMap<StoryRef, Story>, path: &TablePath, root: &str) -> Option<Vec<(usize, usize, usize)>> {
-    let mut story = stories.get(&path.story)?;
-    for &(b, r, c) in &path.hops {
-        let Ids::Table(sh) = story.ids.get(b)? else { return None };
-        story = &sh.rows.get(r)?.cells.get(c)?.story;
-    }
-    let Ids::Table(sh) = story.ids.get(path.block)? else { return None };
-    for (r, row) in sh.rows.iter().enumerate() {
-        for (c, cell) in row.cells.iter().enumerate() {
-            if cell.story.root == root {
-                let mut hops = path.hops.clone();
-                hops.push((path.block, r, c));
-                return Some(hops);
-            }
-        }
-    }
-    None
 }
 
 /// Keeps one placeholder for each table: when two people undo the removal of a table at once each
@@ -767,7 +744,7 @@ fn dedupe_story(story: &mut Story, blocks: &mut Blocks, seen: &mut HashSet<Strin
         }
         if !seen.insert(sh.id.clone()) {
             repeated.push(sh.id.clone());
-            story.ids[b] = Ids::Table(Box::new(TableShape { id: String::new(), cols: Vec::new(), rows: Vec::new(), nested: false }));
+            story.ids[b] = Ids::Table(Box::new(TableShape { id: String::new(), cols: Vec::new(), rows: Vec::new() }));
             blocks[b] = Arc::new(Block::Para(Paragraph::new()));
             continue;
         }
