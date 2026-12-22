@@ -511,6 +511,44 @@ fn two_people_adding_rows_at_once_each_keep_their_caret_in_their_own_row() {
 }
 
 #[test]
+fn another_persons_caret_in_a_cell_stays_in_its_row_when_a_row_is_added_above() {
+    let mut a = seed("start");
+    run(&mut a, "insert.table", json!({"rows": 3, "cols": 2}));
+    let mut b = join(&a);
+    in_cell(&mut a, 1, 0);
+    run(&mut a, "text.insert", json!({"text": "hers"}));
+    pass(&mut a, &mut b);
+    b.collab_set_participant("a", "Ann", [200, 40, 40], &a.collab_presence().unwrap());
+    assert_eq!(b.collab_carets()[0].head, a.sel.focus);
+    in_cell(&mut b, 0, 1);
+    run(&mut b, "table.insertRowBelow", json!({}));
+    let head = &b.collab_carets()[0].head;
+    assert_eq!((&head.path.0[1..3], head.off), (&[2, 0][..], 4), "her caret is still after her word");
+}
+
+#[test]
+fn typing_in_an_added_row_keeps_the_caret_when_someone_adds_a_row_above_it() {
+    let mut host = seed("Report\nIntro");
+    run(&mut host, "caret.docEnd", json!({}));
+    run(&mut host, "insert.table", json!({"rows": 3, "cols": 2}));
+    let (mut a, mut b) = (join(&host), join(&host));
+    in_cell(&mut a, 0, 0);
+    in_cell(&mut b, 0, 1);
+    run(&mut a, "text.insert", json!({"text": "and Ann "}));
+    run(&mut a, "table.insertRowBelow", json!({}));
+    run(&mut b, "text.insert", json!({"text": "and Bob "}));
+    exchange(&mut a, &mut b);
+    let row = a.sel.focus.path.0[1];
+    run(&mut b, "table.insertRowBelow", json!({}));
+    run(&mut a, "text.insert", json!({"text": "last words "}));
+    exchange(&mut a, &mut b);
+    clean(&mut a);
+    clean(&mut b);
+    let path = &a.sel.focus.path.0;
+    assert_eq!((path[1], a.sel.focus.off), (row + 1, 11), "{path:?} {:?}", cell_texts(&a));
+}
+
+#[test]
 fn a_table_the_room_cannot_hold_stops_co_editing_and_stays_in_the_document() {
     let mut a = seed("start");
     run(&mut a, "insert.table", json!({"rows": 500, "cols": 63}));

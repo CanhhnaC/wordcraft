@@ -245,6 +245,14 @@ pub struct Anchor {
     cell: Option<(Cursor, Vec<u32>)>,
 }
 
+/// An [`Anchor`] as presence carries it: encoded cursors in the story and in the table cell.
+pub(crate) struct Spot {
+    pub cursor: Vec<u8>,
+    pub inner: Vec<u32>,
+    pub off: usize,
+    pub cell: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct Blobs {
     by_hash: HashMap<String, Arc<Vec<u8>>>,
@@ -1463,18 +1471,23 @@ impl Replica {
         doc.clamp(&pos)
     }
 
-    /// The stable form of a position, for presence: the cursor's bytes and the rest of the path.
-    pub(crate) fn cursor_bytes(&self, p: &Pos) -> Option<(Vec<u8>, Vec<u32>, usize)> {
+    /// The stable form of a position, for presence.
+    pub(crate) fn spot(&self, p: &Pos) -> Option<Spot> {
         let a = self.anchor(p);
-        Some((a.cursor?.encode(), a.inner, a.off))
+        Some(Spot { cursor: a.cursor?.encode(), inner: a.inner, off: a.off, cell: a.cell.map(|(cursor, _)| cursor.encode()) })
     }
 
-    /// The position a [`Replica::cursor_bytes`] stands for now.
-    pub(crate) fn cursor_pos(&self, bytes: &[u8], inner: Vec<u32>, off: usize) -> Option<Pos> {
-        let cursor = Cursor::decode(bytes).ok()?;
+    /// The position a [`Replica::spot`] stands for now.
+    pub(crate) fn spot_pos(&self, spot: Spot) -> Option<Pos> {
+        let Spot { cursor, inner, off, cell } = spot;
+        let cursor = Cursor::decode(&cursor).ok()?;
         let ContainerID::Root { name, .. } = &cursor.container else { return None };
         let story = *self.stories.iter().find(|(_, s)| s.root == name.as_str())?.0;
-        let a = Anchor { story, cursor: Some(cursor), inner, off, was: Pos { story, path: Path::top(0), off: 0 }, cell: None };
+        let cell = match cell {
+            Some(bytes) => Some((Cursor::decode(&bytes).ok()?, inner.get(2..)?.to_vec())),
+            None => None,
+        };
+        let a = Anchor { story, cursor: Some(cursor), inner, off, was: Pos { story, path: Path::top(0), off: 0 }, cell };
         Some(self.resolve(&a, &self.synced))
     }
 }
