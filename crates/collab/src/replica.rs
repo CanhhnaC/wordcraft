@@ -353,6 +353,7 @@ pub struct Replica {
     /// dropped its Redo after a step that changed nothing (a change would have dropped them).
     redo_dead: usize,
     story_limit: usize,
+    caret: Option<Pos>,
     blobs: Blobs,
     next_id: u64,
     _sub: Subscription,
@@ -412,6 +413,7 @@ impl Replica {
             undo,
             redo_dead: 0,
             story_limit: MAX_STORY_CHARS,
+            caret: None,
             blobs: Blobs::default(),
             next_id: 0,
             _sub: sub,
@@ -464,6 +466,13 @@ impl Replica {
         &self.synced
     }
 
+    /// Tells the next write where the caret is: an edit that could sit in several places among
+    /// equal characters is written where the caret is, so it never takes another person's
+    /// characters for its own.
+    pub fn aim(&mut self, caret: &Pos) {
+        self.caret = Some(caret.clone());
+    }
+
     /// Writes what `doc` changed since the last sync, as one commit tagged with undo step `step`.
     pub fn flush(&mut self, doc: &Document, step: i64) -> Result<bool, Error> {
         self.step.store(step, Ordering::Relaxed);
@@ -500,6 +509,8 @@ impl Replica {
     }
 
     fn write_changes(&mut self, old: &Document, new: &Document) -> Result<bool, Error> {
+        let caret = self.caret.take();
+        let caret = caret.as_ref();
         let d = &self.link.doc;
         let tables = d.get_map(TABLES);
         let objects = d.get_map(OBJECTS);
@@ -508,7 +519,7 @@ impl Replica {
 
         let body = self.stories.entry(StoryRef::Body).or_insert_with(|| Story::new(BODY.to_string()));
         let mut w = Writer { tables: &tables, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id };
-        wrote |= body.write(&d.get_text(BODY), &old.body, &new.body, &mut w)?;
+        wrote |= body.write(&d.get_text(BODY), &old.body, &new.body, caret.filter(|p| p.story == StoryRef::Body), &mut w)?;
 
         let parts = d.get_map(PARTS);
         for (id, part) in &new.parts {
@@ -527,7 +538,7 @@ impl Replica {
             let none: Blocks = Vec::new();
             let old_blocks = was.map(|p| &p.blocks).unwrap_or(&none);
             let mut w = Writer { tables: &tables, objects: &objects, known: &mut self.known, peer, next_id: &mut self.next_id };
-            wrote |= story.write(&d.get_text(root.as_str()), old_blocks, &part.blocks, &mut w)?;
+            wrote |= story.write(&d.get_text(root.as_str()), old_blocks, &part.blocks, caret.filter(|p| p.story == key), &mut w)?;
         }
         for id in old.parts.keys() {
             if !new.parts.contains_key(id) {

@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use loro::cursor::PosType;
 use loro::{LoroMap, LoroText, LoroValue, TextDelta};
-use wordcraft_doc::{Block, Blocks};
+use wordcraft_doc::{Block, Blocks, Pos};
 
 use crate::Error;
 use crate::changes::Changes;
-use crate::diff::{Op, diff};
+use crate::diff::{Op, diff_at};
 use crate::entries::{self, Known};
 use crate::flat::{self, Attrs, Ids, Lookup, Tok};
 use crate::schema::{K_OBJECT, K_TABLE, OBJECTS, TABLES};
@@ -43,6 +43,14 @@ impl Writer<'_> {
 
 fn same(a: &Arc<Block>, b: &Arc<Block>) -> bool {
     Arc::ptr_eq(a, b) || a == b
+}
+
+/// Where `p` is among the tokens of `region` (blocks from `first` on, `lens` tokens each).
+fn token_at(lens: &[u32], region: &[Arc<Block>], first: usize, p: &Pos) -> Option<usize> {
+    let block = (*p.path.0.first()? as usize).checked_sub(first).filter(|b| p.path.0.len() == 1 && *b < region.len())?;
+    let Block::Para(para) = &*region[block] else { return None };
+    let before: usize = lens[..block].iter().map(|&l| l as usize).sum();
+    Some(before + para.text[..para.clamp(p.off)].chars().count())
 }
 
 fn slice(text: &LoroText, start: usize, end: usize) -> Result<Vec<TextDelta>, Error> {
@@ -87,7 +95,14 @@ impl Story {
 
     /// Writes the change from `old` (the blocks as at the last sync) to `new`. Returns whether
     /// anything was written.
-    pub(crate) fn write(&mut self, text: &LoroText, old: &[Arc<Block>], new: &[Arc<Block>], w: &mut Writer<'_>) -> Result<bool, Error> {
+    pub(crate) fn write(
+        &mut self,
+        text: &LoroText,
+        old: &[Arc<Block>],
+        new: &[Arc<Block>],
+        caret: Option<&Pos>,
+        w: &mut Writer<'_>,
+    ) -> Result<bool, Error> {
         if self.spans.len() != old.len() || self.len() != text.len_unicode() {
             return self.rewrite(text, new, w);
         }
@@ -115,7 +130,8 @@ impl Story {
         let old_end = start + self.spans[prefix..old.len() - suffix].iter().map(|&s| s as usize).sum::<usize>();
         let (old_toks, old_ids) = flat::tokens(&slice(text, start, old_end)?);
         let flat = flat::flatten(&new[prefix..new.len() - suffix]);
-        let script = diff(&old_toks, &flat.toks);
+        let region = &new[prefix..new.len() - suffix];
+        let script = diff_at(&old_toks, &flat.toks, caret.and_then(|p| token_at(&flat.lens, region, prefix, p)));
 
         let mut ids: Vec<Option<String>> = vec![None; flat.toks.len()];
         let (mut i, mut j, mut at) = (0usize, 0usize, start);
@@ -188,7 +204,7 @@ impl Story {
         self.spans = Vec::new();
         self.ids = Vec::new();
         let empty: Vec<Arc<Block>> = Vec::new();
-        self.write(text, &empty, blocks, w)
+        self.write(text, &empty, blocks, None, w)
     }
 
     /// Reads the whole story.

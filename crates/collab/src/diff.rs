@@ -12,6 +12,69 @@ pub(crate) enum Op {
 
 const MAX_D: usize = 2_000;
 
+/// [`diff`], with the edit that ends at new position `caret` slid there when equal neighbours let
+/// it sit in several places. Without it the suffix wins, so an insert next to equal characters
+/// could be aligned with them and the edit would be written over someone else's characters.
+pub(crate) fn diff_at<T: PartialEq>(old: &[T], new: &[T], caret: Option<usize>) -> Vec<Op> {
+    let ops = diff(old, new);
+    match caret {
+        Some(c) => slide(&ops, old, new, c),
+        None => ops,
+    }
+}
+
+/// Keep, then what was deleted and what was inserted before the next Keep.
+type Group = (usize, usize, usize);
+
+fn slide<T: PartialEq>(ops: &[Op], old: &[T], new: &[T], caret: usize) -> Vec<Op> {
+    let mut groups: Vec<Group> = vec![(0, 0, 0)];
+    for op in ops {
+        let last = groups.last_mut().expect("one group");
+        match *op {
+            Op::Keep(n) if last.1 + last.2 == 0 => last.0 += n,
+            Op::Keep(n) => groups.push((n, 0, 0)),
+            Op::Delete(n) => last.1 += n,
+            Op::Insert(n) => last.2 += n,
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    for g in 0..groups.len() {
+        let (keep, d, n) = groups[g];
+        i += keep;
+        j += keep;
+        if d + n > 0 {
+            let want = caret as isize - (j + n) as isize;
+            let after = groups.get(g + 1).map_or(0, |x| x.0);
+            let moved = if want < 0 && (-want) as usize <= keep {
+                let t = (-want) as usize;
+                (1..=t).all(|k| (d == 0 || old[i - k] == old[i + d - k]) && (n == 0 || new[j - k] == new[j + n - k])).then_some(want)
+            } else if want > 0 && want as usize <= after {
+                let t = want as usize;
+                (0..t).all(|k| (d == 0 || old[i + d + k] == old[i + k]) && (n == 0 || new[j + n + k] == new[j + k])).then_some(want)
+            } else {
+                None
+            };
+            if let Some(w) = moved {
+                groups[g].0 = (keep as isize + w) as usize;
+                if let Some(x) = groups.get_mut(g + 1) {
+                    x.0 = (x.0 as isize - w) as usize;
+                }
+                i = (i as isize + w) as usize;
+                j = (j as isize + w) as usize;
+            }
+        }
+        i += d;
+        j += n;
+    }
+    let mut out = Vec::new();
+    for (keep, d, n) in groups {
+        push(&mut out, Op::Keep(keep));
+        push(&mut out, Op::Delete(d));
+        push(&mut out, Op::Insert(n));
+    }
+    out
+}
+
 pub(crate) fn diff<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
     let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
     let (old_head, new_head) = (&old[..old.len() - suffix], &new[..new.len() - suffix]);
@@ -129,6 +192,34 @@ mod tests {
             let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
             let ops = diff(&a, &b);
             assert_eq!(apply(&a, &b, &ops), b, "{a:?} -> {b:?}: {ops:?}");
+        }
+    }
+
+    #[test]
+    fn an_insert_next_to_equal_characters_goes_where_the_caret_is() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        let (old, new) = (chars("A1 "), chars("A1 B1 "));
+        assert_eq!(diff(&old, &new), vec![Op::Keep(1), Op::Insert(3), Op::Keep(2)], "without a caret the suffix wins");
+        assert_eq!(diff_at(&old, &new, Some(6)), vec![Op::Keep(3), Op::Insert(3)]);
+        let (old, new) = (chars("aaa"), chars("aaaa"));
+        for caret in 1..=4 {
+            let want: Vec<Op> = [Op::Keep(caret - 1), Op::Insert(1), Op::Keep(4 - caret)].into_iter().filter(|o| *o != Op::Keep(0)).collect();
+            assert_eq!(diff_at(&old, &new, Some(caret)), want);
+        }
+        let (old, new) = (chars("abab"), chars("ab"));
+        assert_eq!(diff_at(&old, &new, Some(2)), vec![Op::Keep(2), Op::Delete(2)]);
+        assert_eq!(diff_at(&old, &new, Some(0)), vec![Op::Delete(2), Op::Keep(2)]);
+    }
+
+    #[test]
+    fn sliding_never_changes_what_the_script_makes() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        for (a, b) in [("aab", "aaxab"), ("xaay", "xay"), ("abab", "abXab"), ("aaaa", "aXaaa"), ("a¶a¶", "a¶a¶a¶"), ("kitten", "sitting")] {
+            let (a, b) = (chars(a), chars(b));
+            for caret in 0..=b.len() {
+                let ops = diff_at(&a, &b, Some(caret));
+                assert_eq!(apply(&a, &b, &ops), b, "{a:?} -> {b:?} caret {caret}: {ops:?}");
+            }
         }
     }
 
