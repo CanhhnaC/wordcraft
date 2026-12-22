@@ -718,6 +718,72 @@ pub(crate) fn cell_hops(stories: &BTreeMap<StoryRef, Story>, path: &TablePath, r
     None
 }
 
+/// Keeps one placeholder for each table: when two people undo the removal of a table at once each
+/// brings its placeholder back, and the later one is shown as an empty paragraph, the same on every
+/// copy.
+pub(crate) fn dedupe_tables(stories: &mut BTreeMap<StoryRef, Story>, doc: &mut Document) -> Vec<String> {
+    let mut once: HashSet<&str> = HashSet::new();
+    if !stories.values().any(|s| repeats(s, &mut once, 0)) {
+        return Vec::new();
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut repeated: Vec<String> = Vec::new();
+    for (key, story) in stories.iter_mut() {
+        let blocks = match key {
+            StoryRef::Body => &mut doc.body,
+            StoryRef::Part(id) => match doc.parts.get_mut(id) {
+                Some(p) => &mut p.blocks,
+                None => continue,
+            },
+        };
+        dedupe_story(story, blocks, &mut seen, &mut repeated, 0);
+    }
+    repeated
+}
+
+fn repeats<'a>(story: &'a Story, once: &mut HashSet<&'a str>, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    for i in &story.ids {
+        let Ids::Table(sh) = i else { continue };
+        if !sh.id.is_empty() && !once.insert(sh.id.as_str()) {
+            return true;
+        }
+        if sh.rows.iter().any(|r| r.cells.iter().any(|c| repeats(&c.story, once, depth + 1))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dedupe_story(story: &mut Story, blocks: &mut Blocks, seen: &mut HashSet<String>, repeated: &mut Vec<String>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for b in 0..story.ids.len().min(blocks.len()) {
+        let Ids::Table(sh) = &mut story.ids[b] else { continue };
+        if sh.id.is_empty() {
+            continue;
+        }
+        if !seen.insert(sh.id.clone()) {
+            repeated.push(sh.id.clone());
+            story.ids[b] = Ids::Table(Box::new(TableShape { id: String::new(), cols: Vec::new(), rows: Vec::new(), nested: false }));
+            blocks[b] = Arc::new(Block::Para(Paragraph::new()));
+            continue;
+        }
+        if let Block::Table(t) = Arc::make_mut(&mut blocks[b]) {
+            for (r, row) in sh.rows.iter_mut().enumerate() {
+                for (c, cell) in row.cells.iter_mut().enumerate() {
+                    if let Some(slot) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
+                        dedupe_story(&mut cell.story, &mut slot.blocks, seen, repeated, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn walk<'a>(story: &'a mut Story, blocks: &'a mut Blocks, hops: &[(usize, usize, usize)]) -> Option<(&'a mut Story, &'a mut Blocks)> {
     let Some((&(b, r, c), rest)) = hops.split_first() else { return Some((story, blocks)) };
     let Ids::Table(sh) = story.ids.get_mut(b)? else { return None };

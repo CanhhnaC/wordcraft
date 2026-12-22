@@ -383,16 +383,16 @@ fn undoing_a_row_someone_typed_in_takes_the_row_and_tells_the_typist() {
 #[test]
 fn a_cell_with_no_block_at_all_is_read_back_as_it_was_written() {
     let mut a = seeded(2, 2);
-    a.edit(|d| table_at(d, 1).rows[1].cells[0].blocks.clear());
-    a.step += 1;
-    a.r.flush(&a.doc, a.step).unwrap();
-    a.r.check(&a.doc).unwrap();
-    let b = Peer::join(&a);
-    assert!(a.doc.same_content(&b.doc));
-    a.edit(|d| type_in(d, 1, 0, "back"));
-    a.step += 1;
-    a.r.flush(&a.doc, a.step).unwrap();
-    a.r.check(&a.doc).unwrap();
+    let shapes: [fn() -> Vec<Arc<Block>>; 4] =
+        [Vec::new, || wordcraft_doc::Cell::with_text("back").blocks, || wordcraft_doc::Cell::empty().blocks, Vec::new];
+    for (i, blocks) in shapes.iter().enumerate() {
+        a.edit(|d| table_at(d, 1).rows[1].cells[0].blocks = blocks());
+        a.step += 1;
+        a.r.flush(&a.doc, a.step).unwrap();
+        a.r.check(&a.doc).unwrap();
+        let b = Peer::join(&a);
+        assert!(a.doc.same_content(&b.doc), "step {i}: a joiner reads the cell as it is");
+    }
 }
 
 #[test]

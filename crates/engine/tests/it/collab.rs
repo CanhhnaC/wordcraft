@@ -291,7 +291,7 @@ fn dims(s: &Session) -> (usize, usize) {
 
 /// One random step in a table: put the caret in a random cell, then type, change the table's
 /// shape, move rows, shade, undo or redo.
-fn table_step(s: &mut Session, rng: &mut Rng, who: usize, count: &mut usize, destructive: bool, typed: &mut Vec<String>) {
+fn table_step(s: &mut Session, rng: &mut Rng, who: usize, count: &mut usize, destructive: bool, small: bool, typed: &mut Vec<String>) {
     let (rows, cols) = dims(s);
     if rows > 0 && cols > 0 {
         in_cell(s, rng.below(rows), rng.below(cols));
@@ -300,6 +300,11 @@ fn table_step(s: &mut Session, rng: &mut Rng, who: usize, count: &mut usize, des
     match pick {
         0..=5 => {
             *count += 1;
+            if small {
+                let letter = ["a", "b"][rng.below(2)];
+                let _ = s.run("text.insert", &json!({"text": letter}));
+                return;
+            }
             let word = ['\u{4e00}', '\u{5e00}']
                 .iter()
                 .enumerate()
@@ -350,17 +355,22 @@ fn table_step(s: &mut Session, rng: &mut Rng, who: usize, count: &mut usize, des
 /// bytes arriving late, repeated and out of order: they converge and the room never differs from
 /// the model.
 fn tables_converge(seed_value: u64, destructive: bool) {
+    tables_converge_with(seed_value, destructive, false);
+}
+
+fn tables_converge_with(seed_value: u64, destructive: bool, small: bool) {
     let mut rng = Rng(seed_value);
-    let mut first = seed("start");
+    let ids = [seed_value.wrapping_mul(7919) + 11, seed_value.wrapping_mul(104_729) + 5000, seed_value.wrapping_mul(1_299_709) + 123_457];
+    let mut first = seed_as("start", ids[0]);
     run(&mut first, "insert.table", json!({"rows": 2 + rng.below(2), "cols": 2 + rng.below(2)}));
-    let mut peers = vec![join(&first), join(&first), first];
+    let mut peers = vec![join_as(&first, ids[1]), join_as(&first, ids[2]), first];
     peers.rotate_right(1);
     let mut mail: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 3];
     let mut count = [0usize; 3];
     let mut typed: Vec<String> = Vec::new();
     for _ in 0..30 {
         let p = rng.below(3);
-        table_step(&mut peers[p], &mut rng, p, &mut count[p], destructive, &mut typed);
+        table_step(&mut peers[p], &mut rng, p, &mut count[p], destructive, small, &mut typed);
         if rng.below(2) == 0
             && let Some(bytes) = peers[p].collab_take_local()
         {
@@ -419,6 +429,96 @@ fn three_sessions_editing_one_table_converge_whatever_bytes_arrive() {
     for seed_value in 0..seeds {
         tables_converge(seed_value, true);
     }
+}
+
+/// Two letters only, so rows and cells are often equal and the room cannot tell them apart by
+/// their text: the people still converge and the room still equals the model.
+#[test]
+fn three_sessions_typing_two_letters_in_one_table_converge() {
+    if let Ok(one) = std::env::var("WORDCRAFT_COLLAB_SEED") {
+        tables_converge_with(one.parse().unwrap(), true, true);
+        return;
+    }
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_TABLE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    for seed_value in (0..seeds).chain([128]) {
+        tables_converge_with(seed_value, true, true);
+    }
+}
+
+#[test]
+fn typing_in_a_table_nested_in_a_cell_meets_typing_in_the_cells_around_it() {
+    for seed_value in 0..8u64 {
+        let mut rng = Rng(seed_value);
+        let mut first = seed("start");
+        run(&mut first, "insert.table", json!({"rows": 2, "cols": 2}));
+        in_cell(&mut first, 0, 0);
+        run(&mut first, "insert.table", json!({"rows": 2, "cols": 2}));
+        let mut a = join(&first);
+        let mut b = join(&first);
+        pass(&mut first, &mut a);
+        pass(&mut first, &mut b);
+        run(&mut a, "text.insert", json!({"text": "inner"}));
+        in_cell(&mut b, rng.below(2), 1);
+        run(&mut b, "text.insert", json!({"text": "outer"}));
+        exchange(&mut a, &mut b);
+        clean(&mut a);
+        clean(&mut b);
+        assert!(a.doc.same_content(&b.doc), "seed {seed_value}");
+        let all = format!("{:?}", a.doc.body);
+        assert!(all.contains("inner") && all.contains("outer"), "seed {seed_value}: both people's words are in the table");
+        assert!(all.matches("Table(").count() >= 2, "seed {seed_value}: the table is nested");
+    }
+}
+
+#[test]
+fn a_caret_in_a_cell_stays_in_its_row_when_someone_adds_a_row_above() {
+    let mut a = seed("start");
+    run(&mut a, "insert.table", json!({"rows": 3, "cols": 2}));
+    let mut b = join(&a);
+    pass(&mut a, &mut b);
+    in_cell(&mut a, 1, 1);
+    run(&mut a, "text.insert", json!({"text": "mine"}));
+    in_cell(&mut b, 1, 0);
+    run(&mut b, "table.insertRowAbove", json!({}));
+    exchange(&mut a, &mut b);
+    clean(&mut a);
+    let path = &a.sel.focus.path.0;
+    assert_eq!((path[1], path[2]), (2, 1), "the caret follows its row down: {path:?}");
+    run(&mut a, "text.insert", json!({"text": "!"}));
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert!(cell_texts(&b).iter().any(|t| t.to_lowercase().contains("mine!")), "{:?}", cell_texts(&b));
+}
+
+#[test]
+fn two_people_adding_rows_at_once_each_keep_their_caret_in_their_own_row() {
+    let mut a = seed("start");
+    run(&mut a, "insert.table", json!({"rows": 3, "cols": 2}));
+    let mut b = join(&a);
+    pass(&mut a, &mut b);
+    in_cell(&mut a, 0, 0);
+    in_cell(&mut b, 0, 1);
+    run(&mut a, "table.insertRowBelow", json!({}));
+    run(&mut b, "table.insertRowBelow", json!({}));
+    run(&mut a, "text.insert", json!({"text": "last words"}));
+    exchange(&mut a, &mut b);
+    clean(&mut a);
+    clean(&mut b);
+    let texts = cell_texts(&a);
+    let row = texts.iter().position(|t| t == "Last words" || t == "last words").expect("her words") / 2;
+    let path = &a.sel.focus.path.0;
+    assert_eq!((path[1] as usize, a.sel.focus.off), (row, 10), "her caret is after her words: {path:?} {texts:?}");
+}
+
+#[test]
+fn a_table_the_room_cannot_hold_stops_co_editing_and_stays_in_the_document() {
+    let mut a = seed("start");
+    run(&mut a, "insert.table", json!({"rows": 500, "cols": 63}));
+    assert!(a.collab_stopped().is_some(), "co-editing stopped");
+    assert!(!a.collab_active());
+    let (rows, cols) = dims(&a);
+    assert_eq!((rows, cols), (500, 63), "the table is still in the document");
+    run(&mut a, "text.insert", json!({"text": "still typing"}));
 }
 
 /// With only typing, row and column inserts, sorts and shading, no one's typing is ever lost.

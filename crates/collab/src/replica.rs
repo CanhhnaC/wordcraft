@@ -242,6 +242,7 @@ pub struct Anchor {
     inner: Vec<u32>,
     off: usize,
     was: Pos,
+    cell: Option<(Cursor, Vec<u32>)>,
 }
 
 #[derive(Default)]
@@ -800,6 +801,10 @@ impl Replica {
         let mut texts = inbox.texts;
         let cells: BTreeMap<String, Changes> = texts.extract_if(.., |root, _| table::is_cell_root(root)).collect();
         self.read_texts(&d, &look, doc, &texts, &reloaded)?;
+        for id in table::dedupe_tables(&mut self.stories, doc) {
+            look.fresh.borrow_mut().remove(&id);
+            inbox.tables.entry(id).or_default();
+        }
         self.read_tables(&d, &look, doc, &inbox.tables, &cells, notices)?;
         let gone = look.gone.take();
         if !notices.contains(&Notice::TableLoss) && gone.iter().any(|r| self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0) {
@@ -811,6 +816,7 @@ impl Replica {
         for (name, keys) in inbox.maps {
             self.read_map(&d, doc, &name, keys, notices);
         }
+        let _ = table::dedupe_tables(&mut self.stories, doc);
         Ok(())
     }
 
@@ -1096,6 +1102,7 @@ impl Replica {
             doc.parts.insert(id, Part { kind, blocks, body });
             self.stories.insert(StoryRef::Part(id), story);
         }
+        let _ = table::dedupe_tables(&mut self.stories, &mut doc);
         doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
@@ -1120,14 +1127,21 @@ impl Replica {
     pub fn materialize(&self) -> Document {
         let d = self.link.doc.clone();
         let look = Maps::new(&d);
-        let story = |root: &str| crate::flat::parse(&d.get_text(root).to_delta(), &look, true).blocks;
+        let mut stories: BTreeMap<StoryRef, Story> = BTreeMap::new();
+        let mut read = |key: StoryRef, root: &str| {
+            let mut story = Story::new(root.to_string());
+            let blocks = story.read_all(&d.get_text(root), &look);
+            stories.insert(key, story);
+            blocks
+        };
         let mut doc = Document::default();
-        doc.body = story(BODY);
+        doc.body = read(StoryRef::Body, BODY);
         for (key, e) in entries::all(&d.get_map(PARTS)) {
             let Ok(id) = key.parse::<u32>() else { continue };
             let Some((kind, body, root)) = read_part(&e) else { continue };
-            doc.parts.insert(id, Part { kind, blocks: story(&root), body });
+            doc.parts.insert(id, Part { kind, blocks: read(StoryRef::Part(id), &root), body });
         }
+        let _ = table::dedupe_tables(&mut stories, &mut doc);
         doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
@@ -1371,7 +1385,7 @@ impl Replica {
 
     /// Holds `p` (a position in the synced model) so [`Replica::resolve`] finds it after changes.
     pub fn anchor(&self, p: &Pos) -> Anchor {
-        let mut a = Anchor { story: p.story, cursor: None, inner: Vec::new(), off: p.off, was: p.clone() };
+        let mut a = Anchor { story: p.story, cursor: None, inner: Vec::new(), off: p.off, was: p.clone(), cell: None };
         let Some(story) = self.stories.get(&p.story) else { return a };
         let Some(&top) = p.path.0.first() else { return a };
         let top = top as usize;
@@ -1392,6 +1406,12 @@ impl Replica {
             }
             _ => {
                 a.inner = p.path.0[1..].to_vec();
+                if let [_, r, c, rest @ ..] = p.path.0.as_slice()
+                    && let Some(Ids::Table(shape)) = story.ids.get(top)
+                    && let Some(cell) = shape.rows.get(*r as usize).and_then(|row| row.cells.get(*c as usize))
+                {
+                    a.cell = self.link.doc.get_text(cell.story.root.as_str()).get_cursor(0, Side::Left).map(|cur| (cur, rest.to_vec()));
+                }
                 start
             }
         };
@@ -1421,7 +1441,21 @@ impl Replica {
             }
             Some(Block::Table(_)) if !a.inner.is_empty() => {
                 let mut path = vec![b as u32];
-                path.extend_from_slice(&a.inner);
+                let moved = a.cell.as_ref().and_then(|(cur, rest)| {
+                    let ContainerID::Root { name, .. } = &cur.container else { return None };
+                    let Some(Ids::Table(shape)) = story.ids.get(b) else { return None };
+                    shape.rows.iter().enumerate().find_map(|(r, row)| {
+                        row.cells.iter().position(|c| c.story.root == name.as_str()).map(|c| {
+                            let mut tail = vec![r as u32, c as u32];
+                            tail.extend_from_slice(rest);
+                            tail
+                        })
+                    })
+                });
+                match moved {
+                    Some(tail) => path.extend(tail),
+                    None => path.extend_from_slice(&a.inner),
+                }
                 Pos { story: a.story, path: Path(path), off: a.off }
             }
             _ => Pos { story: a.story, path: Path::top(b), off: 0 },
@@ -1440,7 +1474,7 @@ impl Replica {
         let cursor = Cursor::decode(bytes).ok()?;
         let ContainerID::Root { name, .. } = &cursor.container else { return None };
         let story = *self.stories.iter().find(|(_, s)| s.root == name.as_str())?.0;
-        let a = Anchor { story, cursor: Some(cursor), inner, off, was: Pos { story, path: Path::top(0), off: 0 } };
+        let a = Anchor { story, cursor: Some(cursor), inner, off, was: Pos { story, path: Path::top(0), off: 0 }, cell: None };
         Some(self.resolve(&a, &self.synced))
     }
 }
