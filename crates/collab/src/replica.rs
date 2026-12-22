@@ -225,6 +225,9 @@ impl Notice {
 pub struct Synced {
     /// The model changed from elsewhere.
     pub changed: bool,
+    /// Changes from elsewhere came into the room's history, whether or not the model shows them
+    /// (text typed into a row removed here does not).
+    pub arrived: bool,
     /// Wrote this replica's own changes.
     pub wrote: bool,
     pub notices: Vec<Notice>,
@@ -743,12 +746,13 @@ impl Replica {
     /// sync), moving `positions` with the text around them.
     pub fn apply(&mut self, doc: &mut Document, positions: &mut [Pos]) -> Result<Synced, Error> {
         let anchors: Vec<Anchor> = if self.link.has_pending() { positions.iter().map(|p| self.anchor(p)).collect() } else { Vec::new() };
+        let held = self.link.doc.oplog_vv();
         self.link.import_queued()?;
+        let mut out = Synced { arrived: self.link.doc.oplog_vv() != held, ..Synced::default() };
         let inbox = std::mem::take(&mut *lock(&self.inbox));
         if inbox.is_empty() {
-            return Ok(Synced::default());
+            return Ok(out);
         }
-        let mut out = Synced::default();
         let before = doc.clone();
         out.revisions = self.read_model(doc, inbox, &mut out.notices)?;
         out.changed = !doc.same_content(&before);

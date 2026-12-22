@@ -1367,3 +1367,49 @@ fn typing_in_a_table_nested_while_others_are_in_the_room_reaches_them_and_stays(
     clean(&mut a);
     clean(&mut b);
 }
+
+/// A table whose rows all differ, so a row that comes back cannot be mistaken for another.
+fn numbered_table(rows: usize, cols: usize) -> Session {
+    let mut a = seed("start");
+    run(&mut a, "insert.table", json!({"rows": rows, "cols": cols}));
+    for r in 0..rows {
+        for c in 0..cols {
+            in_cell(&mut a, r, c);
+            run(&mut a, "text.insert", json!({"text": format!("r{r}c{c} ")}));
+        }
+    }
+    a
+}
+
+#[test]
+fn undoing_a_removal_brings_back_what_another_person_typed_in_it() {
+    for command in ["table.deleteRow", "table.deleteColumn", "table.deleteTable"] {
+        for typing_first in [false, true] {
+            let mut a = numbered_table(3, 3);
+            let mut b = join(&a);
+            pass(&mut a, &mut b);
+            in_cell(&mut a, 1, 1);
+            run(&mut a, "text.insert", json!({"text": "TYPED"}));
+            in_cell(&mut b, 1, 1);
+            run(&mut b, command, json!({}));
+            if typing_first {
+                pass(&mut a, &mut b);
+                pass(&mut b, &mut a);
+            } else {
+                pass(&mut b, &mut a);
+                pass(&mut a, &mut b);
+            }
+            run(&mut b, "edit.undo", json!({}));
+            exchange(&mut a, &mut b);
+            let fresh = join(&a);
+            for (who, s) in [("typist", &a), ("deleter", &b), ("newcomer", &fresh)] {
+                let cells = cell_texts(s).join("|");
+                assert!(cells.contains("TYPED"), "{command} typing_first={typing_first} {who}: {cells}");
+                assert!(cells.contains("r1c1"), "{command} typing_first={typing_first} {who}: {cells}");
+            }
+            assert!(a.doc.same_content(&b.doc) && a.doc.same_content(&fresh.doc), "{command} typing_first={typing_first}");
+            clean(&mut a);
+            clean(&mut b);
+        }
+    }
+}

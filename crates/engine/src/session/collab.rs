@@ -126,7 +126,7 @@ pub(crate) struct Collab {
     rooms: Vec<CoEdit>,
     /// The number the next undo step's changes are tagged with in a room.
     next_step: i64,
-    /// How many times changes from elsewhere reached the model.
+    /// How many times changes from elsewhere arrived, shown in the model or not.
     remote: u64,
     /// For each undo step, `remote` when its undo or redo snapshot was taken: while nothing has
     /// arrived since, that snapshot is exactly what Undo or Redo must give back.
@@ -414,6 +414,9 @@ impl Session {
         let mut doc = self.doc.clone();
         match self.collab.rooms[i].replica.apply(&mut doc, &mut positions) {
             Ok(s) => {
+                if s.arrived || s.changed {
+                    self.collab.remote += 1;
+                }
                 if s.changed {
                     self.take_remote(doc, positions);
                 }
@@ -436,7 +439,6 @@ impl Session {
     /// Makes `doc`, the model with changes from elsewhere, the open document's: no undo step,
     /// and the positions the session holds where the text around them went.
     fn take_remote(&mut self, doc: Document, positions: Vec<Pos>) {
-        self.collab.remote += 1;
         self.doc = doc;
         self.put_positions(positions);
         self.column = None;
