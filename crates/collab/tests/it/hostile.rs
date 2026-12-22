@@ -273,3 +273,41 @@ fn a_table_is_read_once_however_often_its_placeholder_is_repeated() {
     assert_ne!(table, "1.1");
     assert_eq!(tables_shown(&mut honest, &evil), 40);
 }
+
+#[test]
+fn a_table_over_the_cell_limit_is_cut_on_read_and_what_it_hides_survives_a_write() {
+    let (mut honest, evil, table, _) = one_cell_room();
+    let cols = evil.get_movable_list(format!("cols:{table}").as_str());
+    for i in 1..256 {
+        cols.insert(i, format!("a.{i}")).unwrap();
+    }
+    // Each row holds one cell, at the far column: reading fills in the 255 before it.
+    let rows = evil.get_movable_list(format!("rows:{table}").as_str());
+    let map = evil.get_map(format!("tbl:{table}").as_str());
+    for r in 1..400 {
+        rows.insert(r, format!("b.{r}")).unwrap();
+        map.insert(&format!("c:b.{r}:a.255|~end"), entry_of("\"a.255\"".into())).unwrap();
+        evil.get_text(format!("cell:{table}:b.{r}:a.255").as_str()).insert(0, &format!("row{r}\u{2029}")).unwrap();
+    }
+    assert_eq!(tables_shown(&mut honest, &evil), 1);
+    let cells = |d: &Document| match &*d.body[1] {
+        Block::Table(t) => t.rows.iter().map(|r| r.cells.len()).sum::<usize>(),
+        Block::Para(_) => 0,
+    };
+    assert!(cells(&honest.doc) <= 30_000, "{} cells", cells(&honest.doc));
+
+    honest.edit(|d| {
+        let Block::Table(t) = std::sync::Arc::make_mut(&mut d.body[1]) else { panic!() };
+        t.rows.remove(1);
+    });
+    let room = honest.r.link().doc();
+    let ids: Vec<String> = (0..room.get_movable_list(format!("rows:{table}").as_str()).len())
+        .filter_map(|i| room.get_movable_list(format!("rows:{table}").as_str()).get(i))
+        .filter_map(|v| v.into_value().ok()?.into_string().ok().map(|s| s.to_string()))
+        .collect();
+    assert_eq!(ids.len(), 399, "only the removed row left the room");
+    assert!(!ids.contains(&"b.1".to_string()) && ids.contains(&"b.399".to_string()));
+    assert_eq!(room.get_text(format!("cell:{table}:b.399:a.255").as_str()).to_string(), "row399\u{2029}");
+    honest.r.apply(&mut honest.doc, &mut []).unwrap();
+    honest.r.check(&honest.doc).unwrap();
+}

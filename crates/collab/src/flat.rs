@@ -280,7 +280,7 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
                     }
                     None => {
                         out.blocks.push(Arc::new(Block::Para(Paragraph::new())));
-                        TableShape { id: id.clone(), cols: Vec::new(), rows: Vec::new() }
+                        TableShape { id: id.clone(), cols: Vec::new(), rows: Vec::new(), cut: false }
                     }
                 };
                 out.lens.push(1);

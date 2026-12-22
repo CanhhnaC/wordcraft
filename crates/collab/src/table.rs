@@ -33,7 +33,8 @@ use crate::flat::{Ids, Lookup};
 use crate::schema::TBL;
 use crate::story::{Story, Writer};
 
-/// Table size limits: a write over any is refused; a read cuts rows and columns to theirs.
+/// Table size limits: a write over any is refused; a read cuts rows and columns to theirs, and
+/// whole rows from the first one that would pass the cell limit, the same on every copy.
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 32_767;
 const MAX_CELLS: usize = 30_000;
@@ -88,6 +89,8 @@ pub(crate) struct TableShape {
     pub id: String,
     pub cols: Vec<String>,
     pub rows: Vec<RowShape>,
+    /// The read left out some of the room's rows or columns.
+    pub cut: bool,
 }
 
 impl TableShape {
@@ -152,14 +155,17 @@ fn dedupe(ids: Vec<String>) -> Vec<String> {
     ids.into_iter().filter(|s| !s.is_empty() && seen.insert(s.clone())).collect()
 }
 
-/// Makes the list hold `new`, deleting, inserting and moving as little as it can.
-fn reconcile(l: &LoroMovableList, new: &[String]) -> Result<(), Error> {
+/// Makes the list hold `new` where it held `old`, deleting, inserting and moving as little as it
+/// can. An id in neither was cut from what was read and stays.
+fn reconcile(l: &LoroMovableList, old: &[&str], new: &[String]) -> Result<(), Error> {
     let mut cur = list_ids(l);
-    let want: HashSet<&String> = new.iter().collect();
+    let want: HashSet<&str> = new.iter().map(String::as_str).collect();
+    let had: HashSet<&str> = old.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let again: Vec<bool> = cur.iter().map(|id| !seen.insert(id.clone())).collect();
     for i in (0..cur.len()).rev() {
-        let keep = want.contains(&cur[i]);
-        let first_of_all = !cur[..i].contains(&cur[i]);
-        if !keep || !first_of_all {
+        let id = cur[i].as_str();
+        if again[i] || id.is_empty() || (had.contains(id) && !want.contains(id)) {
             l.delete(i, 1).map_err(Error::loro)?;
             cur.remove(i);
         }
@@ -362,7 +368,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
     let cols_l = d.get_movable_list(cols_root(id).as_str());
     let (old_t, mut old_shape) = match old {
         Some((t, s)) => (Some(t), s),
-        None => (None, TableShape { id: id.to_string(), cols: Vec::new(), rows: Vec::new() }),
+        None => (None, TableShape { id: id.to_string(), cols: Vec::new(), rows: Vec::new(), cut: false }),
     };
     let old_rows: Vec<&Row> = old_t.map(|t| t.rows.iter().collect()).unwrap_or_default();
     let new_rows: Vec<&Row> = new.rows.iter().collect();
@@ -438,7 +444,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
         }
         None => (0..nc).map(|_| w.fresh_id()).collect(),
     };
-    reconcile(&cols_l, &new_cols)?;
+    reconcile(&cols_l, &old_shape.cols.iter().map(String::as_str).collect::<Vec<_>>(), &new_cols)?;
     let widths_changed = old_t.is_none_or(|o| o.grid != new.grid) || old_shape.cols != new_cols;
     for (g, c) in new_cols.iter().enumerate().filter(|_| widths_changed) {
         let json = new
@@ -450,7 +456,9 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
     }
 
     let new_row_ids: Vec<String> = pairs.iter().map(|p| p.map(|o| old_shape.rows[o].id.clone()).unwrap_or_else(|| w.fresh_id())).collect();
-    reconcile(&rows_l, &new_row_ids)?;
+    reconcile(&rows_l, &old_shape.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), &new_row_ids)?;
+    // Where rows or columns are cut, what this write leaves in the room may read differently.
+    *w.stale |= old_shape.cut;
 
     let table_changed = old_t.is_none_or(|o| o.props != new.props || o.controls != new.controls);
     if table_changed {
@@ -531,7 +539,7 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
         }
         shape_rows.push(RowShape { id: rid, cells });
     }
-    Ok(TableShape { id: id.to_string(), cols: new_cols, rows: shape_rows })
+    Ok(TableShape { id: id.to_string(), cols: new_cols, rows: shape_rows, cut: old_shape.cut })
 }
 
 /// The table `id` as the room holds it now, with the ids its blocks are matched to, or `None`
@@ -544,6 +552,7 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
     if held.is_empty() && row_ids.is_empty() && cols.is_empty() {
         return None;
     }
+    let mut cut = row_ids.len() > MAX_ROWS || cols.len() > MAX_COLS;
     row_ids.truncate(MAX_ROWS);
     cols.truncate(MAX_COLS);
     let mut owners: HashMap<&str, BTreeMap<String, Value>> = HashMap::new();
@@ -570,65 +579,76 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
     }
     let mut rows = Vec::with_capacity(row_ids.len());
     let mut shape_rows = Vec::with_capacity(row_ids.len());
+    let mut held_cells = 0usize;
     for rid in &row_ids {
         let (row_props, row_controls) = from_fields::<RowProps>(owners.get(format!("r:{rid}").as_str()));
-        let mut found: Vec<(usize, &str, CellProps, ControlWrap, bool, bool)> = Vec::new();
+        let mut found: Vec<Planned<'_>> = Vec::new();
         for (c, fields) in by_row.get(rid.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(&start), Some(end)) = (col_idx.get(c), fields.get(END).and_then(Value::as_str)) else { continue };
-            let (mut cp, cc) = from_fields::<CellProps>(Some(fields));
-            let mut changed = false;
+            let (mut props, controls) = from_fields::<CellProps>(Some(fields));
+            let mut dirty = false;
             if let Some(&e) = col_idx.get(end)
                 && e >= start
                 && e - start < 63
-                && e - start + 1 != cp.span.clamp(1, 63) as usize
+                && e - start + 1 != props.span.clamp(1, 63) as usize
             {
-                cp.span = (e - start + 1) as u32;
-                changed = true;
+                props.span = (e - start + 1) as u32;
+                dirty = true;
             }
             let bare = fields.get(BARE).and_then(Value::as_bool).unwrap_or(false);
-            found.push((start, c, cp, cc, changed, bare));
+            found.push(Planned { start, col: c, props, controls, dirty, bare });
         }
-        found.sort_by_key(|f| f.0);
-        found.dedup_by_key(|f| f.0);
-        let mut cells: Vec<Cell> = Vec::with_capacity(found.len());
-        let mut shapes: Vec<CellShape> = Vec::with_capacity(found.len());
-        let mut starts_of: Vec<usize> = Vec::new();
+        found.sort_by_key(|f| f.start);
+        found.dedup_by_key(|f| f.start);
+        // The row's cells, with one made up for each column no cell covers before the last.
+        let mut plan: Vec<Planned<'_>> = Vec::with_capacity(found.len());
         let mut at = (row_props.grid_before as usize).min(63);
-        let push =
-            |cells: &mut Vec<Cell>, shapes: &mut Vec<CellShape>, col: &str, props: CellProps, controls: ControlWrap, dirty: bool, bare: bool| {
-                let root = cell_root(id, rid, col);
-                let mut story = Story::new(root.clone());
-                let mut blocks = story.read_all(&d.get_text(root.as_str()), look);
-                if bare && blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.text.is_empty())) {
-                    blocks.clear();
-                }
-                cells.push(Cell { props, blocks, controls });
-                shapes.push(CellShape { col: col.to_string(), story, dirty });
-            };
-        for (start, c, cp, cc, changed, bare) in found {
-            if start < at
-                && let (Some(prev), Some(&ps)) = (cells.last_mut(), starts_of.last())
+        for cell in found {
+            if cell.start < at
+                && let Some(prev) = plan.last_mut()
             {
-                prev.props.span = (start - ps).max(1) as u32;
-                if let Some(s) = shapes.last_mut() {
-                    s.dirty = true;
-                }
+                prev.props.span = (cell.start - prev.start).max(1) as u32;
+                prev.dirty = true;
             }
-            while at < start {
-                let col = &cols[at];
-                push(&mut cells, &mut shapes, col, CellProps { span: 1, ..CellProps::default() }, ControlWrap::default(), true, false);
-                starts_of.push(at);
+            while at < cell.start {
+                let props = CellProps { span: 1, ..CellProps::default() };
+                plan.push(Planned { start: at, col: &cols[at], props, controls: ControlWrap::default(), dirty: true, bare: false });
                 at += 1;
             }
-            let span = cp.span.clamp(1, 63) as usize;
-            push(&mut cells, &mut shapes, c, cp, cc, changed, bare);
-            starts_of.push(start);
-            at = start + span;
+            at = cell.start + cell.props.span.clamp(1, 63) as usize;
+            plan.push(cell);
+        }
+        held_cells += plan.len();
+        if held_cells > MAX_CELLS {
+            cut = true;
+            break;
+        }
+        let mut cells: Vec<Cell> = Vec::with_capacity(plan.len());
+        let mut shapes: Vec<CellShape> = Vec::with_capacity(plan.len());
+        for Planned { col, props, controls, dirty, bare, .. } in plan {
+            let root = cell_root(id, rid, col);
+            let mut story = Story::new(root.clone());
+            let mut blocks = story.read_all(&d.get_text(root.as_str()), look);
+            if bare && blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.text.is_empty())) {
+                blocks.clear();
+            }
+            cells.push(Cell { props, blocks, controls });
+            shapes.push(CellShape { col: col.to_string(), story, dirty });
         }
         rows.push(Row { props: row_props, cells, controls: row_controls });
         shape_rows.push(RowShape { id: rid.clone(), cells: shapes });
     }
-    Some((Table { props, grid, rows, controls }, TableShape { id: id.to_string(), cols, rows: shape_rows }))
+    Some((Table { props, grid, rows, controls }, TableShape { id: id.to_string(), cols, rows: shape_rows, cut }))
+}
+
+/// A cell of a row being read, before its text is.
+struct Planned<'a> {
+    start: usize,
+    col: &'a str,
+    props: CellProps,
+    controls: ControlWrap,
+    dirty: bool,
+    bare: bool,
 }
 
 /// The text roots of the cells table `id` has entries for.
@@ -742,10 +762,13 @@ pub(crate) fn descend<'a>(
 pub(crate) fn check_shape(d: &LoroDoc, sh: &TableShape) -> Result<(), String> {
     let rows = dedupe(list_ids(&d.get_movable_list(rows_root(&sh.id).as_str())));
     let have: Vec<&String> = sh.rows.iter().map(|r| &r.id).collect();
-    if rows.iter().collect::<Vec<_>>() != have {
+    if rows.iter().take(if sh.cut { have.len() } else { rows.len() }).collect::<Vec<_>>() != have {
         return Err(format!("table {} holds rows {have:?}, the room {rows:?}", sh.id));
     }
-    let cols = dedupe(list_ids(&d.get_movable_list(cols_root(&sh.id).as_str())));
+    let mut cols = dedupe(list_ids(&d.get_movable_list(cols_root(&sh.id).as_str())));
+    if sh.cut {
+        cols.truncate(sh.cols.len());
+    }
     if cols != sh.cols {
         return Err(format!("table {} holds columns {:?}, the room {cols:?}", sh.id, sh.cols));
     }

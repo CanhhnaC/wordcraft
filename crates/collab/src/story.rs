@@ -66,6 +66,8 @@ pub(crate) struct Writer<'a> {
     pub next_id: &'a mut u64,
     /// Roots of cells this copy wrote text to.
     pub typed: &'a mut BTreeSet<String>,
+    /// Set when the model may no longer be what reading the room gives.
+    pub stale: &'a mut bool,
     pub depth: usize,
 }
 
