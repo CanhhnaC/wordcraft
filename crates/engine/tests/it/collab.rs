@@ -1167,3 +1167,32 @@ fn tracking_round(undoing: bool) {
         }
     }
 }
+
+fn list_ids(s: &Session) -> Vec<Option<u32>> {
+    s.doc
+        .body
+        .iter()
+        .map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => p.props.numbering.map(|n| n.num),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn two_people_starting_a_list_at_once_get_lists_of_their_own() {
+    let mut a = seed("one\ntwo");
+    let mut b = join(&a);
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "para.numbering", json!({}));
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "para.numbering", json!({}));
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc), "converge");
+    let ids = list_ids(&a);
+    assert!(ids.iter().all(|i| i.is_some_and(|i| i != 0)), "both lines are in a list: {ids:?}");
+    assert_ne!(ids[0], ids[1], "each person's list has its own id");
+    assert_eq!(a.doc.numbering.nums.len(), 2, "both lists are kept");
+    clean(&mut a);
+    clean(&mut b);
+}

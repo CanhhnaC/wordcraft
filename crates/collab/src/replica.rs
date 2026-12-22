@@ -406,6 +406,8 @@ pub struct Replica {
     /// Whether the room has ever held a revision: from then on a reference to a revision that
     /// is gone can sit in its text, and reading takes care of it.
     had_revisions: bool,
+    /// Where new list ids come from, set on the numbering read from the room.
+    lane: wordcraft_doc::IdLane,
     story_limit: usize,
     caret: Option<Pos>,
     blobs: Blobs,
@@ -472,6 +474,7 @@ impl Replica {
             nums: Vec::new(),
             top_num: None,
             had_revisions: false,
+            lane: wordcraft_doc::IdLane::default(),
             story_limit: MAX_STORY_CHARS,
             caret: None,
             blobs: Blobs::default(),
@@ -523,6 +526,15 @@ impl Replica {
         self.link.doc.get_map(META).insert(SCHEMA_KEY, SCHEMA).map_err(Error::loro)?;
         self.write(doc, SYSTEM_ORIGIN)?;
         Ok(())
+    }
+
+    /// Makes the lists this replica's person adds take their ids from `lane`.
+    pub fn set_lane(&mut self, lane: wordcraft_doc::IdLane) {
+        self.lane = lane;
+        let mut n = (*self.synced.numbering).clone();
+        n.lane = lane;
+        self.synced.numbering = Arc::new(n.clone());
+        self.view.numbering = Arc::new(n);
     }
 
     /// The model as of the last sync.
@@ -965,7 +977,11 @@ impl Replica {
         }
         match name {
             STYLES => doc.styles = Arc::new(parse_of(&map)),
-            NUMBERING => doc.numbering = Arc::new(parse_of(&map)),
+            NUMBERING => {
+                let mut n: wordcraft_doc::numbering::Numbering = parse_of(&map);
+                n.lane = self.lane;
+                doc.numbering = Arc::new(n);
+            }
             SETTINGS => doc.settings = parse_of(&map),
             REST => self.read_rest(doc),
             REVISIONS => self.read_revisions(doc),

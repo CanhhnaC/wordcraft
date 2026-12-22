@@ -2272,12 +2272,12 @@ impl Document {
                 let abstracts = &self.numbering.abstracts;
                 let abstract_id = match abstracts.iter().find(|b| same_abs(a, b)) {
                     Some(b) => Some(b.id),
-                    None => crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
+                    None => crate::parts::free_id_in(self.id_lane, abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
                         Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id: *fresh, ..a.clone() });
                     }),
                 };
                 let nums = &self.numbering.nums;
-                let fresh = crate::parts::free_id(nums.iter().map(|m| m.id).max(), nums.iter().map(|m| m.id), 1);
+                let fresh = crate::parts::free_id_in(self.id_lane, nums.iter().map(|m| m.id).max(), nums.iter().map(|m| m.id), 1);
                 // Every id taken: no list rather than another's.
                 let (Some(abstract_id), Some(fresh)) = (abstract_id, fresh) else {
                     map.insert(id, 0);

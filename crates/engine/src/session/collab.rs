@@ -197,6 +197,8 @@ impl Session {
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
         self.doc.kept = Default::default();
         self.doc.id_lane = lane_of(replica.peer());
+        Arc::make_mut(&mut self.doc.numbering).lane = self.doc.id_lane;
+        replica.set_lane(self.doc.id_lane);
         self.reset_history();
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
         self.verify_room("seed");
@@ -209,8 +211,10 @@ impl Session {
         if self.room().is_some() {
             return Err("This document is already co-edited.".into());
         }
-        let (replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
+        let (mut replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
         doc.id_lane = lane_of(replica.peer());
+        Arc::make_mut(&mut doc.numbering).lane = doc.id_lane;
+        replica.set_lane(doc.id_lane);
         self.set_document(doc);
         self.dirty = false;
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
