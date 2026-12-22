@@ -1489,3 +1489,60 @@ fn a_table_two_people_brought_back_at_once_shows_once_and_stays_when_the_shown_o
     clean(&mut a);
     clean(&mut b);
 }
+
+/// Every table has rows, and every row cells, on every copy and on one joining now.
+fn tables_are_whole(a: &Session, b: &Session, when: &str) {
+    let fresh = join(a);
+    assert!(a.doc.same_content(&b.doc) && a.doc.same_content(&fresh.doc), "{when}: the copies differ");
+    for block in &fresh.doc.body {
+        if let wordcraft_doc::Block::Table(t) = &**block {
+            assert!(!t.rows.is_empty() && t.rows.iter().all(|r| !r.cells.is_empty()), "{when}: {:?}", dims(&fresh));
+        }
+    }
+}
+
+#[test]
+fn a_table_emptied_by_two_people_reads_as_a_paragraph_and_comes_back_with_undo() {
+    for command in ["table.deleteRow", "table.deleteColumn"] {
+        let mut a = numbered_table(2, 2);
+        let mut b = join(&a);
+        pass(&mut a, &mut b);
+        in_cell(&mut a, 0, 0);
+        run(&mut a, command, json!({}));
+        in_cell(&mut b, usize::from(command == "table.deleteRow"), usize::from(command == "table.deleteColumn"));
+        run(&mut b, command, json!({}));
+        exchange(&mut a, &mut b);
+        tables_are_whole(&a, &b, command);
+        assert_eq!(table_block(&a), None, "{command}: nothing is left of the table");
+        // Typing next to where it was leaves its place in the room.
+        run(&mut a, "caret.docEnd", json!({}));
+        run(&mut a, "text.insert", json!({"text": "after"}));
+        exchange(&mut a, &mut b);
+        run(&mut b, "edit.undo", json!({}));
+        exchange(&mut a, &mut b);
+        tables_are_whole(&a, &b, command);
+        assert!(table_block(&a).is_some(), "{command}: the table is back: {}", body(&a));
+        clean(&mut a);
+        clean(&mut b);
+    }
+}
+
+#[test]
+fn a_row_whose_columns_were_all_replaced_elsewhere_still_has_cells() {
+    let mut a = numbered_table(2, 2);
+    let mut b = join(&a);
+    pass(&mut a, &mut b);
+    in_cell(&mut a, 0, 1);
+    run(&mut a, "table.insertColumnRight", json!({}));
+    for _ in 0..2 {
+        in_cell(&mut a, 0, 0);
+        run(&mut a, "table.deleteColumn", json!({}));
+    }
+    in_cell(&mut b, 1, 0);
+    run(&mut b, "table.insertRowBelow", json!({}));
+    exchange(&mut a, &mut b);
+    tables_are_whole(&a, &b, "row without cells");
+    assert_eq!(dims(&a), (3, 1));
+    clean(&mut a);
+    clean(&mut b);
+}

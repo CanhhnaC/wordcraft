@@ -324,9 +324,6 @@ impl Lookup for Maps<'_> {
         self.depth.set(depth + 1);
         let read = table::read(self.doc, self, id);
         self.depth.set(depth);
-        if read.is_none() {
-            self.fresh.borrow_mut().remove(id);
-        }
         read
     }
 
@@ -911,7 +908,10 @@ impl Replica {
             if !story.ids.get(b).is_some_and(|i| i.holds(t)) {
                 continue;
             }
-            let Some((fresh_table, shape)) = look.table(t) else { continue };
+            let (block, shape) = match look.table(t) {
+                Some((table, shape)) => (Block::Table(table), shape),
+                None => (Block::Para(Paragraph::new()), TableShape::unshown(t)),
+            };
             let mut gone = Vec::new();
             if let Ids::Table(old) = &story.ids[b] {
                 old.roots(&mut gone);
@@ -920,7 +920,6 @@ impl Replica {
             shape.roots(&mut now);
             let now: HashSet<String> = now.into_iter().collect();
             lost |= gone.iter().any(|r| !now.contains(r) && self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0);
-            let block = Block::Table(fresh_table);
             if *blocks[b] != block {
                 blocks[b] = Arc::new(block);
             }

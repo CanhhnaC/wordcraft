@@ -103,6 +103,11 @@ pub(crate) struct TableShape {
 }
 
 impl TableShape {
+    /// The shape of a placeholder shown as an empty paragraph.
+    pub(crate) fn unshown(id: &str) -> TableShape {
+        TableShape { id: id.to_string(), cols: Vec::new(), rows: Vec::new(), cut: false }
+    }
+
     pub(crate) fn roots(&self, out: &mut Vec<String>) {
         for row in &self.rows {
             for cell in &row.cells {
@@ -363,6 +368,8 @@ pub(crate) fn write(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShap
     {
         return Err(Error::TooBig);
     }
+    // Such a table or row reads back in another form (see `read`).
+    *w.stale |= new.rows.is_empty() || new.cols() == 0 || new.rows.iter().any(|r| r.cells.is_empty());
     w.depth += 1;
     let out = write_in(w, id, old, new, caret);
     w.depth -= 1;
@@ -552,13 +559,15 @@ fn write_in(w: &mut Writer<'_>, id: &str, old: Option<(&Table, TableShape)>, new
 }
 
 /// The table `id` as the room holds it now, with the ids its blocks are matched to, or `None`
-/// when the room holds nothing for it.
+/// when the room holds no row or no column for it (none ever, or people removed the last of them
+/// between them). A row none of whose cells are left in the table's columns has an empty cell in
+/// each.
 pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, TableShape)> {
     let map = d.get_map(tbl_root(id).as_str());
     let held = entries::all(&map);
     let mut row_ids = dedupe(list_ids(&d.get_movable_list(rows_root(id).as_str())));
     let mut cols = dedupe(list_ids(&d.get_movable_list(cols_root(id).as_str())));
-    if held.is_empty() && row_ids.is_empty() && cols.is_empty() {
+    if row_ids.is_empty() || cols.is_empty() {
         return None;
     }
     let mut cut = row_ids.len() > MAX_ROWS || cols.len() > MAX_COLS;
@@ -620,12 +629,14 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
                 prev.dirty = true;
             }
             while at < cell.start {
-                let props = CellProps { span: 1, ..CellProps::default() };
-                plan.push(Planned { start: at, col: &cols[at], props, controls: ControlWrap::default(), dirty: true, bare: false });
+                plan.push(Planned::empty(at, &cols[at]));
                 at += 1;
             }
             at = cell.start + cell.props.span.clamp(1, 63) as usize;
             plan.push(cell);
+        }
+        if plan.is_empty() {
+            plan = cols.iter().enumerate().map(|(at, col)| Planned::empty(at, col)).collect();
         }
         held_cells += plan.len();
         if held_cells > MAX_CELLS {
@@ -658,6 +669,13 @@ struct Planned<'a> {
     controls: ControlWrap,
     dirty: bool,
     bare: bool,
+}
+
+impl<'a> Planned<'a> {
+    /// A cell made up where the room has none.
+    fn empty(start: usize, col: &'a str) -> Planned<'a> {
+        Planned { start, col, props: CellProps { span: 1, ..CellProps::default() }, controls: ControlWrap::default(), dirty: true, bare: false }
+    }
 }
 
 /// The text roots of the cells table `id` has entries for.

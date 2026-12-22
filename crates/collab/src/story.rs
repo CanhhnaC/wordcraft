@@ -166,7 +166,15 @@ impl Story {
         let start = self.start_of(prefix);
         let old_end = start + self.spans[prefix..old.len() - suffix].iter().map(|&s| s as usize).sum::<usize>();
         let (old_toks, old_ids) = flat::tokens(&slice(text, start, old_end)?);
-        let flat = flat::flatten(&new[prefix..new.len() - suffix]);
+        let unshown: HashMap<*const Block, String> = old[prefix..old.len() - suffix]
+            .iter()
+            .zip(&self.ids[prefix..old.len() - suffix])
+            .filter_map(|(block, ids)| match (&**block, ids) {
+                (Block::Para(_), Ids::Table(sh)) => Some((Arc::as_ptr(block), sh.id.clone())),
+                _ => None,
+            })
+            .collect();
+        let flat = flat::flatten(&new[prefix..new.len() - suffix], &unshown);
         let region = &new[prefix..new.len() - suffix];
         let script = diff_at(&old_toks, &flat.toks, caret.and_then(|p| token_at(&flat.lens, region, prefix, p)));
         let mut old_tables: HashMap<String, (&Table, TableShape)> = HashMap::new();
@@ -200,6 +208,9 @@ impl Story {
                 }
             }
         }
+        for (k, id) in &flat.unshown {
+            ids[*k].get_or_insert_with(|| id.clone());
+        }
         for (id, tok) in ids.iter_mut().zip(&flat.toks) {
             if matches!(tok, Tok::Table | Tok::Obj) && id.is_none() {
                 *id = Some(w.fresh_id());
@@ -221,6 +232,10 @@ impl Story {
             desired[k] = Arc::new(vec![(K_TABLE.to_string(), LoroValue::from(id.as_str()))]);
             shapes.insert(id, shape);
         }
+        for &(k, _) in &flat.unshown {
+            let Some(id) = &ids[k] else { continue };
+            desired[k] = Arc::new(vec![(K_TABLE.to_string(), LoroValue::from(id.as_str()))]);
+        }
         for &(k, object) in &flat.objects {
             let Some(id) = &ids[k] else { continue };
             put_entry(w, id, object)?;
@@ -239,6 +254,9 @@ impl Story {
             block_ids.push(match &*new[prefix + b] {
                 Block::Table(_) => {
                     ids.get(toks.start).cloned().flatten().and_then(|id| shapes.remove(&id)).map(|s| Ids::Table(Box::new(s))).unwrap_or_default()
+                }
+                Block::Para(_) if flat.unshown.iter().any(|u| u.0 == toks.start) => {
+                    ids[toks.start].as_deref().map(|id| Ids::Table(Box::new(TableShape::unshown(id)))).unwrap_or_default()
                 }
                 Block::Para(_) => {
                     let o: Vec<String> = toks.filter(|&t| flat.toks[t] == Tok::Obj).filter_map(|t| ids[t].clone()).collect();

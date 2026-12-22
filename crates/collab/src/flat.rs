@@ -83,12 +83,23 @@ pub(crate) struct Flat<'a> {
     /// Tables and inline objects by token index.
     pub tables: Vec<(usize, &'a Table)>,
     pub objects: Vec<(usize, &'a InlineObject)>,
+    /// Unshown tables by token index.
+    pub unshown: Vec<(usize, String)>,
     /// Tokens per block.
     pub lens: Vec<u32>,
 }
 
-pub(crate) fn flatten(blocks: &[Arc<Block>]) -> Flat<'_> {
-    let mut f = Flat { toks: Vec::new(), attrs: Vec::new(), tables: Vec::new(), objects: Vec::new(), lens: Vec::with_capacity(blocks.len()) };
+/// `unshown` gives the table id of a block that is the empty paragraph shown for a table's
+/// placeholder, which stays a placeholder of that table.
+pub(crate) fn flatten<'a>(blocks: &'a [Arc<Block>], unshown: &HashMap<*const Block, String>) -> Flat<'a> {
+    let mut f = Flat {
+        toks: Vec::new(),
+        attrs: Vec::new(),
+        tables: Vec::new(),
+        objects: Vec::new(),
+        unshown: Vec::new(),
+        lens: Vec::with_capacity(blocks.len()),
+    };
     let none: Arc<Attrs> = Arc::new(Vec::new());
     for b in blocks {
         let start = f.toks.len();
@@ -98,7 +109,14 @@ pub(crate) fn flatten(blocks: &[Arc<Block>]) -> Flat<'_> {
                 f.toks.push(Tok::Table);
                 f.attrs.push(none.clone());
             }
-            Block::Para(p) => flatten_para(p, &mut f),
+            Block::Para(p) => match unshown.get(&Arc::as_ptr(b)) {
+                Some(id) => {
+                    f.unshown.push((f.toks.len(), id.clone()));
+                    f.toks.push(Tok::Table);
+                    f.attrs.push(none.clone());
+                }
+                None => flatten_para(p, &mut f),
+            },
         }
         f.lens.push((f.toks.len() - start) as u32);
     }
@@ -284,7 +302,7 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
                     }
                     None => {
                         out.blocks.push(Arc::new(Block::Para(Paragraph::new())));
-                        TableShape { id: id.clone(), cols: Vec::new(), rows: Vec::new(), cut: false }
+                        TableShape::unshown(id)
                     }
                 };
                 out.lens.push(1);
