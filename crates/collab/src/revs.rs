@@ -4,6 +4,8 @@
 //! and the model lists them in the order of their numbers. This module turns the model's
 //! references (`ins`, `del` and `rev` anywhere in the document) into the room's and back.
 
+use std::cell::Cell;
+
 use wordcraft_doc::rev_refs::rewrite_doc_revisions;
 use wordcraft_doc::{Document, ID_LANES, IdLane, Revision};
 
@@ -35,11 +37,16 @@ pub(crate) fn to_room(doc: &Document, nums: &[u32]) -> Document {
 }
 
 /// `view` (references are numbers of the room) with each reference to number `nums[i]` made one to
-/// revision `i`; references to a number no revision has go.
-pub(crate) fn to_model(view: &Document, nums: &[u32]) -> Document {
+/// revision `i`, and whether any went because no revision has its number.
+pub(crate) fn to_model(view: &Document, nums: &[u32]) -> (Document, bool) {
     let mut d = view.clone();
-    rewrite_doc_revisions(&mut d, &|n| nums.binary_search(&n).ok().map(|i| i as u32));
-    d
+    let dangling = Cell::new(false);
+    rewrite_doc_revisions(&mut d, &|n| {
+        let at = nums.binary_search(&n).ok().map(|i| i as u32);
+        dangling.set(dangling.get() || at.is_none());
+        at
+    });
+    (d, dangling.get())
 }
 
 /// Where each revision of the list numbered `before` is in the list numbered `after`.

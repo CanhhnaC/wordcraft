@@ -412,6 +412,25 @@ fn empty_story() -> Blocks {
     vec![Arc::new(Block::Para(Paragraph::new()))]
 }
 
+/// Reads every story into `doc`: the body, then the parts by number.
+fn read_stories(d: &LoroDoc, look: &Maps<'_>, doc: &mut Document) -> BTreeMap<StoryRef, Story> {
+    let mut parts: Vec<(u32, (PartKind, TextBody, String))> =
+        entries::all(&d.get_map(PARTS)).iter().filter_map(|(key, e)| Some((key.parse().ok()?, read_part(e)?))).collect();
+    parts.sort_by_key(|p| p.0);
+    let mut body = Story::new(BODY.to_string());
+    doc.body = body.read_all(&d.get_text(BODY), look);
+    let mut stories = BTreeMap::from([(StoryRef::Body, body)]);
+    doc.parts.clear();
+    for (id, (kind, body, root)) in parts {
+        let mut story = Story::new(root.clone());
+        let blocks = story.read_all(&d.get_text(root.as_str()), look);
+        doc.parts.insert(id, Part { kind, blocks, body });
+        stories.insert(StoryRef::Part(id), story);
+    }
+    let _ = table::dedupe_tables(&mut stories, doc);
+    stories
+}
+
 /// A document's replica in a room.
 pub struct Replica {
     link: Link,
@@ -432,9 +451,9 @@ pub struct Replica {
     nums: Vec<u32>,
     /// The highest revision number seen.
     top_num: Option<u32>,
-    /// Whether the room has ever held a revision: from then on a reference to a revision that
-    /// is gone can sit in its text, and reading takes care of it.
-    had_revisions: bool,
+    /// Some text read refers to a revision the room does not hold, so the model leaves it out:
+    /// a revision that arrives afterwards may be that one.
+    dangling: bool,
     /// Where new list ids come from, set on the numbering read from the room.
     lane: wordcraft_doc::IdLane,
     story_limit: usize,
@@ -502,7 +521,7 @@ impl Replica {
             view: None,
             nums: Vec::new(),
             top_num: None,
-            had_revisions: false,
+            dangling: false,
             lane: wordcraft_doc::IdLane::default(),
             story_limit: MAX_STORY_CHARS,
             caret: None,
@@ -512,8 +531,7 @@ impl Replica {
             _sub: sub,
         };
         let view = r.read_everything();
-        r.had_revisions = !r.nums.is_empty();
-        r.synced = if r.nums.is_empty() { view } else { revs::to_model(&view, &r.nums) };
+        (r.synced, r.dangling) = revs::to_model(&view, &r.nums);
         r.view = if r.nums.is_empty() { None } else { Some(revs::to_room(&r.synced, &r.nums)) };
         r
     }
@@ -776,9 +794,22 @@ impl Replica {
     fn read_model(&mut self, doc: &mut Document, inbox: Inbox, notices: &mut Vec<Notice>) -> Result<Option<Vec<Option<u32>>>, Error> {
         let nums_before = self.nums.clone();
         let mut view = if nums_before.is_empty() && doc.revisions.is_empty() { doc.clone() } else { revs::to_room(doc, &nums_before) };
-        self.had_revisions |= !nums_before.is_empty();
-        match catch_unwind(AssertUnwindSafe(|| self.read_inbox(&mut view, inbox, notices))) {
-            Ok(Ok(())) => {}
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            self.read_inbox(&mut view, inbox, notices)?;
+            let (model, mut dangling) = revs::to_model(&view, &self.nums);
+            dangling |= self.dangling;
+            if !dangling || self.nums.iter().all(|n| nums_before.binary_search(n).is_ok()) {
+                return Ok((model, dangling));
+            }
+            // A new revision may be one that text read earlier refers to.
+            self.reread(&mut view, notices)?;
+            Ok(revs::to_model(&view, &self.nums))
+        }));
+        let model = match read {
+            Ok(Ok((model, dangling))) => {
+                self.dangling = dangling;
+                model
+            }
             Ok(Err(e)) => {
                 self.nums = nums_before;
                 return Err(e);
@@ -787,10 +818,8 @@ impl Replica {
                 self.nums = nums_before;
                 return Err(Error::Panic);
             }
-        }
+        };
         self.top_num = self.top_num.into_iter().chain(self.nums.iter().copied()).max();
-        self.had_revisions |= !self.nums.is_empty();
-        let model = if !self.had_revisions { view } else { revs::to_model(&view, &self.nums) };
         self.view = if self.nums.is_empty() { None } else { Some(revs::to_room(&model, &self.nums)) };
         *doc = model;
         Ok((self.nums != nums_before).then(|| revs::shift(&nums_before, &self.nums)))
@@ -1108,24 +1137,30 @@ impl Replica {
         out
     }
 
+    /// Reads every story again, as a joining copy would.
+    fn reread(&mut self, doc: &mut Document, notices: &mut Vec<Notice>) -> Result<(), Error> {
+        let d = self.link.doc.clone();
+        if self.stories.values().any(|s| d.get_text(s.root.as_str()).len_unicode() > self.story_limit) {
+            return Err(Error::TooBig);
+        }
+        let mut was = Vec::new();
+        self.stories.values().for_each(|s| s.collect_roots(&mut was));
+        self.stories = read_stories(&d, &Maps::new(&d), doc);
+        let mut now = Vec::new();
+        self.stories.values().for_each(|s| s.collect_roots(&mut now));
+        let now: HashSet<String> = now.into_iter().collect();
+        let lost = was.iter().any(|r| !now.contains(r) && self.typed.contains(r) && d.get_text(r.as_str()).len_unicode() > 0);
+        if lost && !notices.contains(&Notice::TableLoss) {
+            notices.push(Notice::TableLoss);
+        }
+        Ok(())
+    }
+
     /// Reads the whole model from the room, setting up every story.
     fn read_everything(&mut self) -> Document {
         let d = self.link.doc.clone();
-        let look = Maps::new(&d);
         let mut doc = Document::default();
-        let mut body = Story::new(BODY.to_string());
-        doc.body = body.read_all(&d.get_text(BODY), &look);
-        self.stories.clear();
-        self.stories.insert(StoryRef::Body, body);
-        for (key, e) in entries::all(&d.get_map(PARTS)) {
-            let Ok(id) = key.parse::<u32>() else { continue };
-            let Some((kind, body, root)) = read_part(&e) else { continue };
-            let mut story = Story::new(root.clone());
-            let blocks = story.read_all(&d.get_text(root.as_str()), &look);
-            doc.parts.insert(id, Part { kind, blocks, body });
-            self.stories.insert(StoryRef::Part(id), story);
-        }
-        let _ = table::dedupe_tables(&mut self.stories, &mut doc);
+        self.stories = read_stories(&d, &Maps::new(&d), &mut doc);
         doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
@@ -1149,22 +1184,8 @@ impl Replica {
     /// The model read afresh from the room, for checking that it matches the synced one.
     pub fn materialize(&self) -> Document {
         let d = self.link.doc.clone();
-        let look = Maps::new(&d);
-        let mut stories: BTreeMap<StoryRef, Story> = BTreeMap::new();
-        let mut read = |key: StoryRef, root: &str| {
-            let mut story = Story::new(root.to_string());
-            let blocks = story.read_all(&d.get_text(root), &look);
-            stories.insert(key, story);
-            blocks
-        };
         let mut doc = Document::default();
-        doc.body = read(StoryRef::Body, BODY);
-        for (key, e) in entries::all(&d.get_map(PARTS)) {
-            let Ok(id) = key.parse::<u32>() else { continue };
-            let Some((kind, body, root)) = read_part(&e) else { continue };
-            doc.parts.insert(id, Part { kind, blocks: read(StoryRef::Part(id), &root), body });
-        }
-        let _ = table::dedupe_tables(&mut stories, &mut doc);
+        read_stories(&d, &Maps::new(&d), &mut doc);
         doc.styles = Arc::new(parse_of(&d.get_map(STYLES)));
         doc.numbering = Arc::new(parse_of(&d.get_map(NUMBERING)));
         doc.settings = parse_of(&d.get_map(SETTINGS));
@@ -1176,9 +1197,7 @@ impl Replica {
         self.read_rest(&mut doc);
         let (revisions, nums) = self.revision_entries();
         doc.revisions = revisions;
-        if self.had_revisions || !nums.is_empty() {
-            doc = revs::to_model(&doc, &nums);
-        }
+        doc = revs::to_model(&doc, &nums).0;
         for (name, files) in [(MEDIA, &mut doc.media), (FILES, &mut doc.passthrough)] {
             for (key, e) in entries::all(&d.get_map(name)) {
                 if let Ok(h) = serde_json::from_str::<String>(&e.json)

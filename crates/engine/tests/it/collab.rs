@@ -1413,3 +1413,47 @@ fn undoing_a_removal_brings_back_what_another_person_typed_in_it() {
         }
     }
 }
+
+/// Every copy, and one joining now, reads the same document with every tracked mark naming a
+/// revision that exists.
+fn same_marks_everywhere(copies: &[&Session], when: &str) {
+    let fresh = join(copies[0]);
+    for s in copies.iter().copied().chain([&fresh]) {
+        let mut named = Vec::new();
+        wordcraft_doc::rev_refs::collect_doc_revisions(&s.doc, &mut |i| {
+            named.push(i as usize);
+            true
+        });
+        assert!(named.iter().all(|&i| i < s.doc.revisions.len()), "{when}: {named:?} of {}", s.doc.revisions.len());
+        assert!(s.doc.same_content(&copies[0].doc), "{when}: the copies differ");
+    }
+}
+
+#[test]
+fn a_mark_whose_revision_is_gone_reads_the_same_live_and_on_a_fresh_join() {
+    for verb in ["review.acceptAll", "review.rejectAll"] {
+        let mut a = seed("start");
+        let mut b = join(&a);
+        run(&mut b, "review.trackChanges", json!({"value": true}));
+        run(&mut b, "text.insert", json!({"text": "xy"}));
+        pass(&mut b, &mut a);
+        // Joins before the accept or reject and the Enter that crosses it, and hears of both at once.
+        let mut late = join(&a);
+        run(&mut b, "text.newParagraph", json!({}));
+        run(&mut a, verb, json!({}));
+        let mut between = join(&a);
+        exchange(&mut a, &mut b);
+        for c in [&mut late, &mut between] {
+            c.collab_receive(&a.collab_link().unwrap().snapshot().unwrap());
+        }
+        same_marks_everywhere(&[&a, &b, &late, &between], verb);
+        run(&mut a, "edit.undo", json!({}));
+        exchange(&mut a, &mut b);
+        for c in [&mut late, &mut between] {
+            c.collab_receive(&a.collab_link().unwrap().snapshot().unwrap());
+        }
+        same_marks_everywhere(&[&a, &b, &late, &between], &format!("{verb} undone"));
+        clean(&mut a);
+        clean(&mut b);
+    }
+}
