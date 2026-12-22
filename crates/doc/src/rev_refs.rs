@@ -2,7 +2,9 @@
 //! text, tables, parts, styles and numbering. Callers read them to see which are used, or
 //! rewrite them when the table of revisions changes its order.
 
-use crate::{InlineObject, Paragraph};
+use std::sync::Arc;
+
+use crate::{Block, InlineObject, Paragraph};
 
 /// Where a reference points after a rewrite; `None` drops the tracked change that holds it.
 pub type Remap<'a> = dyn Fn(u32) -> Option<u32> + 'a;
@@ -317,7 +319,7 @@ fn collect_block(block: &crate::Block, f: &mut impl FnMut(u32) -> bool) {
     }
 }
 
-fn collect_blocks(blocks: &crate::Blocks, f: &mut impl FnMut(u32) -> bool) {
+fn collect_blocks(blocks: &[Arc<Block>], f: &mut impl FnMut(u32) -> bool) {
     for b in blocks {
         collect_block(b, f);
     }
@@ -496,6 +498,45 @@ pub fn collect_doc_revisions(doc: &crate::Document, f: &mut impl FnMut(u32) -> b
     }
     collect_styles(&doc.styles, f);
     collect_numbering(&doc.numbering, f);
+}
+
+/// [`collect_doc_revisions`], leaving out what `doc` shares with `old`: body and part blocks
+/// kept at the ends, unchanged styles and numbering, and other content equal to `old`'s. For a
+/// caller that knows `old` refers to no revision.
+pub fn collect_new_revisions(old: &crate::Document, doc: &crate::Document, f: &mut impl FnMut(u32) -> bool) {
+    fn new_blocks<'a>(old: &[Arc<Block>], new: &'a [Arc<Block>]) -> &'a [Arc<Block>] {
+        let head = old.iter().zip(new).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+        let (old, new) = (old.get(head..).unwrap_or_default(), new.get(head..).unwrap_or_default());
+        let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+        new.get(..new.len() - tail).unwrap_or_default()
+    }
+    collect_blocks(new_blocks(&old.body, &doc.body), f);
+    if old.last_section != doc.last_section {
+        collect_section(&doc.last_section, f);
+    }
+    for (id, part) in &doc.parts {
+        let was = old.parts.get(id).map(|p| p.blocks.as_slice()).unwrap_or_default();
+        collect_blocks(new_blocks(was, &part.blocks), f);
+    }
+    for (was, sep) in [(&old.footnote_separators, &doc.footnote_separators), (&old.endnote_separators, &doc.endnote_separators)] {
+        if was == sep {
+            continue;
+        }
+        for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+            collect_blocks(blocks, f);
+        }
+    }
+    if old.glossary != doc.glossary {
+        for bb in &doc.glossary {
+            collect_blocks(&bb.blocks, f);
+        }
+    }
+    if !Arc::ptr_eq(&old.styles, &doc.styles) {
+        collect_styles(&doc.styles, f);
+    }
+    if !Arc::ptr_eq(&old.numbering, &doc.numbering) {
+        collect_numbering(&doc.numbering, f);
+    }
 }
 
 pub fn rewrite_doc_revisions(doc: &mut crate::Document, remap: &Remap<'_>) {

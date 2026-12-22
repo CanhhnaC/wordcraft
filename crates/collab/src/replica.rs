@@ -415,6 +415,17 @@ fn empty_story() -> Blocks {
     vec![Arc::new(Block::Para(Paragraph::new()))]
 }
 
+/// Whether `new` refers to a revision outside what it shares with `old`, which refers to none.
+/// While the room holds no revision, this is all a read or a write has to look at.
+fn refers_anew(old: &Document, new: &Document) -> bool {
+    let mut found = false;
+    wordcraft_doc::rev_refs::collect_new_revisions(old, new, &mut |_| {
+        found = true;
+        false
+    });
+    found
+}
+
 /// Reads every story into `doc`: the body, then the parts by number.
 fn read_stories(d: &LoroDoc, look: &Maps<'_>, doc: &mut Document) -> BTreeMap<StoryRef, Story> {
     let mut parts: Vec<(u32, (PartKind, TextBody, String))> =
@@ -620,13 +631,20 @@ impl Replica {
     }
 
     fn write(&mut self, doc: &Document, origin: &str) -> Result<bool, Error> {
-        let plan = revs::plan(&self.synced.revisions, &self.nums, &doc.revisions, revs::lane_of(self.link.peer()), self.top_num);
-        let (view, dropped) = revs::to_room(doc, &plan.nums);
+        let tracked = !self.nums.is_empty() || !doc.revisions.is_empty() || refers_anew(&self.synced, doc);
+        let plan = tracked.then(|| revs::plan(&self.synced.revisions, &self.nums, &doc.revisions, revs::lane_of(self.link.peer()), self.top_num));
+        let (view, dropped) = match &plan {
+            Some(p) => {
+                let (view, dropped) = revs::to_room(doc, &p.nums);
+                (Some(view), dropped)
+            }
+            None => (None, false),
+        };
         let (old, took_synced) = match self.view.take() {
             Some(v) => (v, false),
             None => (std::mem::take(&mut self.synced), true),
         };
-        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, &view, &plan)));
+        let result = catch_unwind(AssertUnwindSafe(|| self.write_changes(&old, view.as_ref().unwrap_or(doc), plan.as_ref())));
         let wrote = match result {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => {
@@ -647,9 +665,12 @@ impl Replica {
         self.synced = doc.clone();
         // What was left out of the room has to leave the model too.
         self.stale |= dropped;
-        self.view = (!plan.nums.is_empty()).then_some(view);
-        self.top_num = self.top_num.into_iter().chain(plan.nums.iter().copied()).max();
-        self.nums = plan.nums;
+        self.view = None;
+        if let Some(p) = plan {
+            self.view = view.filter(|_| !p.nums.is_empty());
+            self.top_num = self.top_num.into_iter().chain(p.nums.iter().copied()).max();
+            self.nums = p.nums;
+        }
         Ok(wrote)
     }
 
@@ -661,7 +682,7 @@ impl Replica {
         }
     }
 
-    fn write_changes(&mut self, old: &Document, new: &Document, plan: &revs::Plan) -> Result<bool, Error> {
+    fn write_changes(&mut self, old: &Document, new: &Document, revisions: Option<&revs::Plan>) -> Result<bool, Error> {
         let caret = self.caret.take();
         let caret = caret.as_ref();
         let d = &self.link.doc;
@@ -730,16 +751,18 @@ impl Replica {
         if rest_differs(old, new) {
             wrote |= write_split(&mut self.known, REST, &d.get_map(REST), &split(&rest_value(new)))?;
         }
-        let map = d.get_map(REVISIONS);
-        for &j in &plan.put {
-            if let Ok(json) = serde_json::to_string(&new.revisions[j]) {
-                self.known.put(REVISIONS, &map, &plan.nums[j].to_string(), &json, None)?;
+        if let Some(plan) = revisions {
+            let map = d.get_map(REVISIONS);
+            for &j in &plan.put {
+                if let Ok(json) = serde_json::to_string(&new.revisions[j]) {
+                    self.known.put(REVISIONS, &map, &plan.nums[j].to_string(), &json, None)?;
+                    wrote = true;
+                }
+            }
+            for n in &plan.gone {
+                self.known.delete(REVISIONS, &map, &n.to_string())?;
                 wrote = true;
             }
-        }
-        for n in &plan.gone {
-            self.known.delete(REVISIONS, &map, &n.to_string())?;
-            wrote = true;
         }
         if old.comments != new.comments {
             let map = d.get_map(COMMENTS);
@@ -817,14 +840,20 @@ impl Replica {
         let mut view = if nums_before.is_empty() && doc.revisions.is_empty() { doc.clone() } else { revs::to_room(doc, &nums_before).0 };
         let read = catch_unwind(AssertUnwindSafe(|| {
             self.read_inbox(&mut view, inbox, notices)?;
+            // With no revision before or now, `view` started as a clone of `doc`, so only what the
+            // read replaced can refer to one.
+            if nums_before.is_empty() && doc.revisions.is_empty() && self.nums.is_empty() && !refers_anew(doc, &view) {
+                return Ok((None, self.dangling));
+            }
             let (model, mut dangling) = revs::to_model(&view, &self.nums);
             dangling |= self.dangling;
             if !dangling || self.nums.iter().all(|n| nums_before.binary_search(n).is_ok()) {
-                return Ok((model, dangling));
+                return Ok((Some(model), dangling));
             }
             // A new revision may be one that text read earlier refers to.
             self.reread(&mut view, notices)?;
-            Ok(revs::to_model(&view, &self.nums))
+            let (model, dangling) = revs::to_model(&view, &self.nums);
+            Ok((Some(model), dangling))
         }));
         let model = match read {
             Ok(Ok((model, dangling))) => {
@@ -841,8 +870,8 @@ impl Replica {
             }
         };
         self.top_num = self.top_num.into_iter().chain(self.nums.iter().copied()).max();
-        self.view = if self.nums.is_empty() { None } else { Some(revs::to_room(&model, &self.nums).0) };
-        *doc = model;
+        self.view = if self.nums.is_empty() { None } else { Some(revs::to_room(model.as_ref().unwrap_or(&view), &self.nums).0) };
+        *doc = model.unwrap_or(view);
         Ok((self.nums != nums_before).then(|| revs::shift(&nums_before, &self.nums)))
     }
 
