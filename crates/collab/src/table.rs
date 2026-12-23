@@ -39,10 +39,9 @@ use crate::story::{Story, Writer};
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 32_767;
 const MAX_CELLS: usize = 30_000;
-/// Empty cells a read makes up where the room has none, for a table whose own cells number `held`.
-/// Rows and columns people add at once meet in such cells. A few hundred row and column ids name
-/// tens of thousands of them, and a room can hold many tables, so what they cost has to follow what
-/// the room holds.
+/// Empty cells a read may make up for a table with `held` cells of its own. Rows and columns added
+/// at once meet in such cells, but ids alone can name tens of thousands in every table, so the cost
+/// has to follow what the table holds.
 const fn most_made_up(held: usize) -> usize {
     1000 + 8 * held
 }
