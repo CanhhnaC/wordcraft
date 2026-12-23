@@ -1617,3 +1617,57 @@ fn pasting_text_cut_before_its_revision_went_leaves_no_mark_of_it() {
     clean(&mut a);
     clean(&mut b);
 }
+
+/// The paragraph styles of every comment's text, by comment id.
+fn comment_styles(s: &Session) -> Vec<(u32, Option<String>)> {
+    s.doc
+        .comments
+        .iter()
+        .map(|(id, c)| (*id, s.doc.para(StoryRef::Part(c.part), &wordcraft_doc::Path(vec![0])).and_then(|p| p.props.style.clone())))
+        .collect()
+}
+
+fn comment_on_word(s: &mut Session, end: bool, text: &str) {
+    run(s, if end { "caret.docEnd" } else { "caret.docStart" }, json!({}));
+    run(s, "review.newComment", json!({"text": text}));
+}
+
+#[test]
+fn two_people_writing_the_first_comment_at_once_share_one_comment_style() {
+    let mut a = seed("one two");
+    let mut b = join(&a);
+    comment_on_word(&mut a, false, "from a");
+    comment_on_word(&mut b, true, "from b");
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    let styles = comment_styles(&a);
+    assert_eq!(styles.len(), 2);
+    assert!(styles.iter().all(|(_, st)| st.as_deref() == Some("CommentText")), "{styles:?}");
+    assert_eq!(a.doc.styles.styles.iter().filter(|st| st.name == "annotation text").count(), 1);
+    clean(&mut a);
+    clean(&mut b);
+}
+
+#[test]
+fn undoing_the_first_comment_leaves_another_persons_comment_its_style() {
+    let mut a = seed("one two");
+    let mut b = join(&a);
+    comment_on_word(&mut a, false, "from a");
+    exchange(&mut a, &mut b);
+    comment_on_word(&mut b, true, "from b");
+    exchange(&mut a, &mut b);
+    run(&mut a, "edit.undo", json!({}));
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    let styles = comment_styles(&b);
+    assert_eq!(styles.len(), 1, "only b's comment is left");
+    let id = styles[0].1.clone().expect("a comment style");
+    assert!(b.doc.styles.get(&id).is_some(), "the style b's comment names is still defined");
+    run(&mut a, "edit.redo", json!({}));
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert_eq!(comment_styles(&b).len(), 2);
+    assert_eq!(b.doc.styles.styles.iter().filter(|st| st.name == "annotation text").count(), 1);
+    clean(&mut a);
+    clean(&mut b);
+}

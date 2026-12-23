@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wordcraft_collab::{Error, Notice, Replica};
-use wordcraft_doc::{Document, Pos};
+use wordcraft_doc::{Document, Pos, StoryRef};
 
 use super::Session;
 
@@ -523,6 +523,12 @@ impl Session {
             }
         };
         let before = std::mem::replace(&mut self.doc, doc);
+        if back
+            && keep_used_styles(&before, &mut self.doc)
+            && let Err(e) = self.collab.rooms[i].replica.flush_aside(&self.doc)
+        {
+            self.stop_room(i, &e);
+        }
         let steps = 1 + match reached {
             Some(r) if back && r < first => below.iter().position(|s| *s <= r).map_or(0, |k| k + 1),
             Some(r) if !back && r >= until => below.iter().take_while(|s| **s <= r).count(),
@@ -704,4 +710,28 @@ fn lane_of(peer: u64) -> wordcraft_doc::IdLane {
         return wordcraft_doc::IdLane::default();
     }
     wordcraft_doc::IdLane::of_peer(peer)
+}
+
+/// Puts back the paragraph styles an undo took out of `doc` that its text still names: one person's
+/// first comment adds the comment style, and others' comments use it from then on. Returns whether
+/// any went back.
+fn keep_used_styles(before: &Document, doc: &mut Document) -> bool {
+    let gone: Vec<_> = before.styles.styles.iter().filter(|st| doc.styles.get(&st.id).is_none()).collect();
+    if gone.is_empty() {
+        return false;
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for story in std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|k| StoryRef::Part(*k))) {
+        for path in doc.para_paths(story) {
+            if let Some(id) = doc.para(story, &path).and_then(|p| p.props.style.as_ref()) {
+                used.insert(id.clone());
+            }
+        }
+    }
+    let mut any = false;
+    for st in gone.into_iter().filter(|st| used.contains(&st.id)) {
+        Arc::make_mut(&mut doc.styles).upsert(st.clone());
+        any = true;
+    }
+    any
 }
