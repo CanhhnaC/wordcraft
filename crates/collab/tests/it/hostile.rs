@@ -313,6 +313,22 @@ fn a_table_over_the_cell_limit_is_cut_on_read_and_what_it_hides_survives_a_write
 }
 
 #[test]
+fn a_table_of_row_and_column_ids_alone_shows_few_of_the_cells_they_name() {
+    let (mut honest, evil, table, _) = one_cell_room();
+    for (name, count) in [("cols", 200), ("rows", 140)] {
+        let list = evil.get_movable_list(format!("{name}:{table}").as_str());
+        for i in 1..count {
+            list.insert(i, format!("a.{i}")).unwrap();
+        }
+    }
+    assert_eq!(tables_shown(&mut honest, &evil), 1);
+    let Block::Table(t) = &*honest.doc.body[1] else { panic!() };
+    let cells = t.rows.iter().map(|r| r.cells.len()).sum::<usize>();
+    assert!((800..=1200).contains(&cells), "{cells} cells");
+    assert_eq!(evil.get_movable_list(format!("rows:{table}").as_str()).len(), 140, "the rest stays in the room");
+}
+
+#[test]
 fn ids_the_room_never_makes_are_not_read_into_root_names() {
     for bad in ["a/b", "a\0b", "a:b", "A.1", "1.", ""] {
         for which in ["row", "column", "table"] {

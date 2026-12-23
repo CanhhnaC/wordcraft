@@ -34,10 +34,17 @@ use crate::schema::TBL;
 use crate::story::{Story, Writer};
 
 /// Table size limits: a write over any is refused; a read cuts rows and columns to theirs, and
-/// whole rows from the first one that would pass the cell limit, the same on every copy.
+/// whole rows from the first one that would pass the cell limit or need too many cells made up
+/// ([`most_made_up`]), the same on every copy.
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 32_767;
 const MAX_CELLS: usize = 30_000;
+/// Empty cells a read may make up for a table with `held` cells of its own. Rows and columns added
+/// at once meet in such cells, but ids alone can name tens of thousands in every table, so the cost
+/// has to follow what the table holds.
+const fn most_made_up(held: usize) -> usize {
+    1000 + 8 * held
+}
 /// Deepest table nesting written or read.
 pub(crate) const MAX_DEPTH: usize = 40;
 const CONTROLS: &str = "~controls";
@@ -598,7 +605,9 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
     }
     let mut rows = Vec::with_capacity(row_ids.len());
     let mut shape_rows = Vec::with_capacity(row_ids.len());
-    let mut held_cells = 0usize;
+    let mut shown = 0usize;
+    let mut made_up = 0usize;
+    let most = most_made_up(by_row.values().map(Vec::len).sum());
     for rid in &row_ids {
         let (row_props, row_controls) = from_fields::<RowProps>(owners.get(format!("r:{rid}").as_str()));
         let mut found: Vec<Planned<'_>> = Vec::new();
@@ -615,7 +624,7 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
                 dirty = true;
             }
             let bare = fields.get(BARE).and_then(Value::as_bool).unwrap_or(false);
-            found.push(Planned { start, col: c, props, controls, dirty, bare });
+            found.push(Planned { start, col: c, props, controls, dirty, bare, made_up: false });
         }
         found.sort_by_key(|f| f.start);
         found.dedup_by_key(|f| f.start);
@@ -639,8 +648,9 @@ pub(crate) fn read(d: &LoroDoc, look: &dyn Lookup, id: &str) -> Option<(Table, T
         if plan.is_empty() {
             plan = cols.iter().enumerate().map(|(at, col)| Planned::empty(at, col)).collect();
         }
-        held_cells += plan.len();
-        if held_cells > MAX_CELLS {
+        shown += plan.len();
+        made_up += plan.iter().filter(|c| c.made_up).count();
+        if shown > MAX_CELLS || made_up > most {
             cut = true;
             break;
         }
@@ -670,12 +680,21 @@ struct Planned<'a> {
     controls: ControlWrap,
     dirty: bool,
     bare: bool,
+    made_up: bool,
 }
 
 impl<'a> Planned<'a> {
     /// A cell made up where the room has none.
     fn empty(start: usize, col: &'a str) -> Planned<'a> {
-        Planned { start, col, props: CellProps { span: 1, ..CellProps::default() }, controls: ControlWrap::default(), dirty: true, bare: false }
+        Planned {
+            start,
+            col,
+            props: CellProps { span: 1, ..CellProps::default() },
+            controls: ControlWrap::default(),
+            dirty: true,
+            bare: false,
+            made_up: true,
+        }
     }
 }
 
