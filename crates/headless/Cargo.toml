@@ -1,0 +1,19 @@
+[package]
+name = "wordcraft-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WordCraft with no window: a .docx or .odt file into a co-editing room's snapshot, and a snapshot back into a .docx"
+
+[lints]
+workspace = true
+
+[dependencies]
+wordcraft-collab = { workspace = true }
+wordcraft-doc = { workspace = true }
+wordcraft-docx = { workspace = true }
+wordcraft-formats = { workspace = true }
+
+[dev-dependencies]
+zip = { workspace = true }
+wordcraft-doc = { workspace = true }
