@@ -35,6 +35,40 @@ const MAX_STAMPS: usize = 4096;
 /// Told once when the room refers to pictures or files this copy has not been handed yet.
 const MEDIA_MISSING: &str = "Some pictures or files in this document have not arrived yet; they appear once they do.";
 
+/// Why a room stopped, as a person is told.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StopReason {
+    /// The room was written by a newer WordCraft whose schema this one can't read.
+    NewerSchema(i64),
+    /// The room refused a change or something inside co-editing failed; the text is for support.
+    Internal(String),
+}
+
+/// Something to tell the person co-editing. The interface renders each kind in the person's
+/// language; [`RoomMessage::english`] is the same text for hosts with no catalog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomMessage {
+    /// Two people changed the same thing at once and one change was dropped.
+    Dropped(Notice),
+    /// Pictures or files the document refers to have not arrived.
+    MediaMissing,
+    /// Co-editing stopped; this copy is kept as it was.
+    Stopped(StopReason),
+}
+
+impl RoomMessage {
+    pub fn english(&self) -> String {
+        match self {
+            RoomMessage::Dropped(n) => n.message().to_string(),
+            RoomMessage::MediaMissing => MEDIA_MISSING.to_string(),
+            RoomMessage::Stopped(StopReason::NewerSchema(v)) => {
+                format!("Co-editing stopped: the room was written by a newer WordCraft (schema {v}). Your copy is kept as it was.")
+            }
+            RoomMessage::Stopped(StopReason::Internal(why)) => format!("Co-editing stopped: {why}. Your copy is kept as it was."),
+        }
+    }
+}
+
 /// Another person in the room: who they are, and where their caret was when they last said.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Participant {
@@ -51,6 +85,24 @@ pub struct RemoteCaret {
     pub color: [u8; 3],
     pub head: Pos,
     pub anchor: Pos,
+}
+
+/// Longest participant name kept: a peer's own claim, shown and announced as is.
+const MAX_NAME_CHARS: usize = 64;
+
+/// Someone coming or going in the open document's room, for a screen reader (what the canvas
+/// draws for sighted people, carets with names, has no text of its own).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PresenceEvent {
+    /// Another person joined; `paragraph` is the 1-based body paragraph their caret is in, when
+    /// it is known.
+    Joined {
+        name: String,
+        paragraph: Option<usize>,
+    },
+    Left {
+        name: String,
+    },
 }
 
 pub(crate) struct CoEdit {
@@ -80,7 +132,9 @@ pub(crate) struct Collab {
     pub(crate) verify: bool,
     pub(crate) violations: Vec<String>,
     /// What people should be told: changes dropped where two met, co-editing stopping.
-    messages: Vec<String>,
+    messages: Vec<RoomMessage>,
+    presence_events: Vec<PresenceEvent>,
+    new_people: Vec<String>,
     #[cfg(test)]
     panic_on_violation: bool,
 }
@@ -142,6 +196,7 @@ impl Session {
         let mut replica = Replica::new(link);
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
         self.doc.kept = Default::default();
+        self.doc.id_lane = lane_of(replica.peer());
         self.reset_history();
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
         self.verify_room("seed");
@@ -154,7 +209,8 @@ impl Session {
         if self.room().is_some() {
             return Err("This document is already co-edited.".into());
         }
-        let (replica, doc) = Replica::join(link).map_err(|e| e.to_string())?;
+        let (replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
+        doc.id_lane = lane_of(replica.peer());
         self.set_document(doc);
         self.dirty = false;
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
@@ -191,6 +247,15 @@ impl Session {
     /// Content hashes the room refers to that this replica lacks, to download.
     pub fn collab_wanted(&self) -> Vec<String> {
         self.room().map(|c| c.replica.wanted()).unwrap_or_default()
+    }
+
+    /// Removes the table and object entries of the room that no text refers to, when this person
+    /// has nothing to undo or redo. The host calls it only when this person is alone in the room:
+    /// someone else's Undo could still bring such an entry's placeholder back. Returns how many
+    /// went.
+    pub fn collab_collect_orphans(&mut self) -> usize {
+        let Some(i) = self.room_index() else { return 0 };
+        self.collab.rooms[i].replica.collect_orphans().unwrap_or(0)
     }
 
     /// Hands a downloaded picture or file to the replica, and syncs so it reaches the model.
@@ -230,17 +295,47 @@ impl Session {
     pub fn collab_set_participant(&mut self, id: &str, name: &str, color: [u8; 3], presence: &[u8]) {
         let Some(i) = self.room_index() else { return };
         let list = &mut self.collab.rooms[i].participants;
-        let p = Participant { id: id.to_string(), name: name.to_string(), color, presence: presence.to_vec() };
+        let p = Participant { id: id.to_string(), name: name.chars().take(MAX_NAME_CHARS).collect(), color, presence: presence.to_vec() };
         match list.iter_mut().find(|q| q.id == id) {
             Some(q) => *q = p,
-            None => list.push(p),
+            None => {
+                list.push(p);
+                self.collab.new_people.push(id.to_string());
+            }
         }
     }
 
     pub fn collab_remove_participant(&mut self, id: &str) {
         if let Some(i) = self.room_index() {
-            self.collab.rooms[i].participants.retain(|p| p.id != id);
+            let list = &mut self.collab.rooms[i].participants;
+            if let Some(at) = list.iter().position(|p| p.id == id) {
+                let gone = list.remove(at);
+                self.collab.new_people.retain(|n| n != id);
+                self.collab.presence_events.push(PresenceEvent::Left { name: gone.name });
+            }
         }
+    }
+
+    /// Who joined or left since the last call, with where a newcomer's caret is. A person is
+    /// announced once their caret has arrived, so the place is known.
+    pub fn collab_take_presence_events(&mut self) -> Vec<PresenceEvent> {
+        let waiting = std::mem::take(&mut self.collab.new_people);
+        let mut still = Vec::new();
+        for id in waiting {
+            let Some(c) = self.room() else { break };
+            let Some(p) = c.participants.iter().find(|p| p.id == id) else { continue };
+            match c.replica.caret(&p.presence) {
+                Some(caret) => {
+                    let paragraph =
+                        (caret.head.story == wordcraft_doc::StoryRef::Body).then_some(caret.head.path.0.first().map(|b| *b as usize + 1)).flatten();
+                    let event = PresenceEvent::Joined { name: p.name.clone(), paragraph };
+                    self.collab.presence_events.push(event);
+                }
+                None => still.push(id),
+            }
+        }
+        self.collab.new_people = still;
+        std::mem::take(&mut self.collab.presence_events)
     }
 
     /// The other people's carets in the open document, where they are now.
@@ -313,7 +408,7 @@ impl Session {
                 if s.changed {
                     self.take_remote(doc, positions);
                 }
-                self.collab.messages.extend(s.notices.into_iter().map(|n: Notice| n.message().to_string()));
+                self.collab.messages.extend(s.notices.into_iter().map(|n: Notice| RoomMessage::Dropped(n)));
                 self.note_missing();
                 self.verify_room("apply");
             }
@@ -340,7 +435,7 @@ impl Session {
         let c = &mut self.collab.rooms[i];
         let missing = !c.replica.wanted().is_empty();
         if missing && !c.missing {
-            self.collab.messages.push(MEDIA_MISSING.to_string());
+            self.collab.messages.push(RoomMessage::MediaMissing);
         }
         c.missing = missing;
     }
@@ -353,7 +448,11 @@ impl Session {
                 c.read_only = true;
             }
         }
-        self.collab.messages.push(format!("Co-editing stopped: {why}. Your copy is kept as it was."));
+        let reason = match e {
+            Error::Schema(v) => StopReason::NewerSchema(*v),
+            _ => StopReason::Internal(why),
+        };
+        self.collab.messages.push(RoomMessage::Stopped(reason));
     }
 
     /// Undoes the newest undo step through the room: this person's changes in it, not what
@@ -531,6 +630,11 @@ impl Session {
     /// What people should be told since the last call: a change dropped where two met, or
     /// co-editing stopping.
     pub fn collab_take_messages(&mut self) -> Vec<String> {
+        self.collab_take_room_messages().iter().map(RoomMessage::english).collect()
+    }
+
+    /// [`Session::collab_take_messages`] as values, for an interface to render in its language.
+    pub fn collab_take_room_messages(&mut self) -> Vec<RoomMessage> {
         std::mem::take(&mut self.collab.messages)
     }
 
@@ -571,4 +675,13 @@ impl Session {
         }
         self
     }
+}
+
+/// The lane a copy hands ids out of. The lib's own tests run every document in a room and compare
+/// documents built apart, so they keep ids in step with no lanes; the lanes have their own tests.
+fn lane_of(peer: u64) -> wordcraft_doc::IdLane {
+    if cfg!(test) {
+        return wordcraft_doc::IdLane::default();
+    }
+    wordcraft_doc::IdLane::of_peer(peer)
 }

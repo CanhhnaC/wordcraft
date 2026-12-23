@@ -1,4 +1,4 @@
-//! The names a room's Loro document uses (schema 1, D11).
+//! The names a room's Loro document uses.
 //!
 //! ```text
 //! meta (Map)        schema
@@ -18,7 +18,7 @@
 //! [`K_OBJECT`]. Character formatting is one mark per property (`c:<field>`), so two people setting
 //! different properties on the same text both keep theirs. Mark values are the property's JSON.
 
-pub const SCHEMA: i64 = 1;
+pub const SCHEMA: i64 = 2;
 
 pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";

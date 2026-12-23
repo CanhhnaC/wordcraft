@@ -1394,3 +1394,24 @@ fn next_shape_id_accounts_for_shapes_in_note_separators() {
     }
     assert_eq!(allocated, 3);
 }
+
+#[test]
+fn ids_in_a_lane_stay_in_it_and_never_reuse_one() {
+    let lane = IdLane(Some(7));
+    assert_eq!(free_id_in(IdLane::default(), Some(5), [5].into_iter(), 1), Some(6));
+    let a = free_id_in(lane, Some(5), [5].into_iter(), 1).unwrap();
+    assert_eq!(a % ID_LANES, 7);
+    assert!(a > 5);
+    let b = free_id_in(lane, Some(a), [5, a].into_iter(), 1).unwrap();
+    assert_eq!((b % ID_LANES, b > a), (7, true));
+    assert_eq!(free_id_in(lane, None, std::iter::empty(), 1).map(|i| i % ID_LANES), Some(7));
+    assert_eq!(free_id_in(lane, Some(u32::MAX - 1), [u32::MAX - 1].into_iter(), 1), Some(u32::MAX));
+    let mut d = Document::new();
+    d.id_lane = lane;
+    let one = d.add_part(PartKind::Header, Vec::new());
+    let two = d.add_part(PartKind::Header, Vec::new());
+    assert!(one % ID_LANES == 7 && two % ID_LANES == 7 && two > one);
+    let k1 = d.add_media(vec![1], "png");
+    let k2 = d.add_media(vec![2], "png");
+    assert_ne!(k1, k2);
+}

@@ -508,3 +508,200 @@ fn a_file_through_a_room_saves_as_it_does_without_one() {
     assert!(kept_drift.iter().all(|n| n.ends_with(".odt")), "{kept_drift:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn text_boxes_added_at_once_by_two_people_both_stay() {
+    let mut a = seed("one two three");
+    let mut b = join(&a);
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "insert.textBox", json!({"text": "Ann's box"}));
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "insert.textBox", json!({"text": "Bob's box"}));
+    exchange(&mut a, &mut b);
+    exchange(&mut a, &mut b);
+    let boxes = |s: &Session| {
+        let mut t: Vec<String> = s.doc.parts.keys().map(|k| s.doc.plain_text(StoryRef::Part(*k))).collect();
+        t.sort();
+        t
+    };
+    assert_eq!(boxes(&a), ["Ann's box", "Bob's box"]);
+    assert_eq!(boxes(&b), boxes(&a));
+    assert!(a.collab_take_messages().is_empty());
+    assert!(b.collab_take_messages().is_empty());
+    clean(&mut a);
+    clean(&mut b);
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn png_of(rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap()
+}
+
+#[test]
+fn pictures_added_at_once_by_two_people_get_their_own_names() {
+    let mut a = seed("pictures");
+    let mut b = join(&a);
+    let (red, blue) = (png_of([200, 0, 0]), png_of([0, 0, 200]));
+    run(&mut a, "caret.docStart", json!({}));
+    run(&mut a, "insert.picture", json!({"data": base64(&red), "width": 40}));
+    run(&mut b, "caret.docEnd", json!({}));
+    run(&mut b, "insert.picture", json!({"data": base64(&blue), "width": 40}));
+    for _ in 0..2 {
+        exchange(&mut a, &mut b);
+        for (hash, bytes) in a.collab_uploads() {
+            let _ = hash;
+            b.collab_add_blob(bytes.to_vec());
+        }
+        for (_, bytes) in b.collab_uploads() {
+            a.collab_add_blob(bytes.to_vec());
+        }
+    }
+    exchange(&mut a, &mut b);
+    assert_eq!(a.doc.media.len(), 2, "{:?}", a.doc.media.keys().collect::<Vec<_>>());
+    assert_eq!(b.doc.media.len(), 2);
+    assert!(a.doc.same_content(&b.doc));
+    let told = a.collab_take_messages();
+    assert!(told.iter().all(|m| m.contains("have not arrived")), "{told:?}");
+    assert!(told.len() <= 1, "{told:?}");
+    assert!(b.collab_wanted().is_empty() && a.collab_wanted().is_empty());
+    clean(&mut a);
+    clean(&mut b);
+}
+
+/// Tokens a person types are made of characters no other token has, so a whole-token insert
+/// cannot be aligned with a neighbour's characters (a limit of diffing text without the caret).
+fn token(who: usize, n: usize) -> String {
+    let unique = char::from_u32(0x4e00 + (who * 1000 + n) as u32).unwrap();
+    format!("{}{unique}", ['A', 'B', 'C'][who])
+}
+
+fn tokens(s: &Session, who: char) -> Vec<String> {
+    let mut t: Vec<String> = body(s).split_whitespace().filter(|w| w.starts_with(who)).map(str::to_owned).collect();
+    t.sort();
+    t
+}
+fn settle(peers: &mut [Session]) {
+    for _ in 0..3 {
+        for p in 0..peers.len() {
+            if let Some(bytes) = peers[p].collab_take_local() {
+                for (q, o) in peers.iter_mut().enumerate() {
+                    if q != p {
+                        o.collab_receive(&bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The multi-person undo property: whatever order several people type, undo and redo in, Undo
+/// takes back only the undoing person's own tokens, everyone converges, and Redo brings back
+/// exactly what that person's Undo took.
+fn multi_undo(seed_value: u64) {
+    let mut rng = Rng(seed_value);
+    let first = seed("start ");
+    let second = join(&first);
+    let third = join(&first);
+    let mut peers = vec![first, second, third];
+    let names = ['A', 'B', 'C'];
+    let mut count = [0usize; 3];
+    for _ in 0..40 {
+        let p = rng.below(3);
+        let op = rng.below(6);
+        match op {
+            0..=2 => {
+                let at = if rng.below(2) == 0 { "caret.docStart" } else { "caret.docEnd" };
+                run(&mut peers[p], at, json!({}));
+                count[p] += 1;
+                run(&mut peers[p], "text.insert", json!({"text": format!("{} ", token(p, count[p]))}));
+            }
+            3 => {
+                let _ = peers[p].run("edit.undo", &json!({}));
+            }
+            4 => {
+                let _ = peers[p].run("edit.redo", &json!({}));
+            }
+            _ => {}
+        }
+        if rng.below(2) == 0 {
+            settle(&mut peers);
+        }
+    }
+    settle(&mut peers);
+    for p in 1..3 {
+        assert!(peers[0].doc.same_content(&peers[p].doc), "seed {seed_value}: converge");
+    }
+    let who = rng.below(3);
+    for _ in 0..200 {
+        let was = body(&peers[who]);
+        let _ = peers[who].run("edit.redo", &json!({}));
+        settle(&mut peers);
+        if body(&peers[who]) == was {
+            break;
+        }
+    }
+    let before: Vec<Vec<String>> = names.iter().map(|n| tokens(&peers[0], *n)).collect();
+    for _ in 0..200 {
+        let was = body(&peers[who]);
+        let _ = peers[who].run("edit.undo", &json!({}));
+        settle(&mut peers);
+        if body(&peers[who]) == was {
+            break;
+        }
+    }
+    assert_eq!(tokens(&peers[0], names[who]), Vec::<String>::new(), "seed {seed_value}: all of {}'s own tokens undone", names[who]);
+    for o in 0..3 {
+        if o != who {
+            assert_eq!(tokens(&peers[0], names[o]), before[o], "seed {seed_value}: {} untouched by {}'s Undo", names[o], names[who]);
+        }
+    }
+    for p in 1..3 {
+        assert!(peers[0].doc.same_content(&peers[p].doc), "seed {seed_value}: converge after undo");
+    }
+    for _ in 0..200 {
+        let was = body(&peers[who]);
+        let _ = peers[who].run("edit.redo", &json!({}));
+        settle(&mut peers);
+        if body(&peers[who]) == was {
+            break;
+        }
+    }
+    assert_eq!(tokens(&peers[0], names[who]), before[who], "seed {seed_value}: Redo brings back what Undo took");
+    for p in &mut peers {
+        clean(p);
+    }
+}
+
+#[test]
+fn several_people_undoing_and_redoing_only_ever_move_their_own_changes() {
+    let seeds: u64 = std::env::var("WORDCRAFT_COLLAB_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    for s in 0..seeds {
+        multi_undo(s);
+    }
+}
+
+#[test]
+fn a_participants_name_is_cut_to_a_sane_length() {
+    let a = seed("x");
+    let mut b = join(&a);
+    b.collab_set_participant("p1", &"n".repeat(5000), [1, 2, 3], &[]);
+    b.collab_remove_participant("p1");
+    let told = b.collab_take_presence_events();
+    assert!(matches!(&told[..], [wordcraft_engine::PresenceEvent::Left { name }] if name.chars().count() == 64), "{told:?}");
+}

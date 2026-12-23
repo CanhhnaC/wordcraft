@@ -52,8 +52,11 @@ impl WordApp {
         }
         let rev = self.session.rev();
         self.session.collab_sync();
-        for m in self.session.collab_take_messages() {
-            self.post_status(i18n::t(&m).to_owned(), STATUS_LONG_MS, Tone::Bad);
+        for m in self.session.collab_take_room_messages() {
+            self.post_status(room_message_text(&m), STATUS_LONG_MS, Tone::Bad);
+        }
+        for e in self.session.collab_take_presence_events() {
+            crate::announce::say(self, presence_text(&e));
         }
         if self.session.rev() != rev {
             ctx.request_repaint();
@@ -292,5 +295,79 @@ mod tests {
     fn new_tab_features_cut_the_opener_and_referrer() {
         let features: Vec<&str> = super::NEW_TAB_FEATURES.split(',').collect();
         assert!(features.contains(&"noopener") && features.contains(&"noreferrer"), "{features:?}");
+    }
+}
+
+/// What a room message says, in the interface language. The templates are literal here so the
+/// string catalog finds them.
+pub(crate) fn presence_text(e: &wordcraft_engine::PresenceEvent) -> String {
+    use wordcraft_engine::PresenceEvent;
+    match e {
+        PresenceEvent::Joined { name, paragraph: Some(n) } => {
+            i18n::fmt(tl!("{name} joined the document and is in paragraph {paragraph}."), &[("name", name), ("paragraph", &n.to_string())])
+        }
+        PresenceEvent::Joined { name, paragraph: None } => i18n::fmt(tl!("{name} joined the document."), &[("name", name)]),
+        PresenceEvent::Left { name } => i18n::fmt(tl!("{name} left the document."), &[("name", name)]),
+    }
+}
+
+pub(crate) fn room_message_text(m: &wordcraft_engine::RoomMessage) -> String {
+    use wordcraft_engine::collab::Notice;
+    use wordcraft_engine::{RoomMessage, StopReason};
+    match m {
+        RoomMessage::Dropped(Notice::Table) => {
+            tl!("Someone else changed this table at the same time; only one of the changes to it was kept.").to_owned()
+        }
+        RoomMessage::Dropped(Notice::Object) => {
+            tl!("Someone else changed the same picture or object at the same time; only one change was kept.").to_owned()
+        }
+        RoomMessage::Dropped(Notice::Part) => {
+            tl!("Someone else added a header, footer, note or text box at the same time; only one was kept.").to_owned()
+        }
+        RoomMessage::Dropped(Notice::Document) => {
+            tl!("Someone else changed the same document setting, style or comment at the same time; only one change was kept.").to_owned()
+        }
+        RoomMessage::Dropped(Notice::Media) => tl!("Someone else replaced the same picture or file at the same time; only one was kept.").to_owned(),
+        RoomMessage::MediaMissing => tl!("Some pictures or files in this document have not arrived yet; they appear once they do.").to_owned(),
+        RoomMessage::Stopped(StopReason::NewerSchema(v)) => i18n::fmt(
+            tl!("Co-editing stopped: the room was written by a newer WordCraft (schema {version}). Your copy is kept as it was."),
+            &[("version", &v.to_string())],
+        ),
+        RoomMessage::Stopped(StopReason::Internal(why)) => {
+            i18n::fmt(tl!("Co-editing stopped: {reason}. Your copy is kept as it was."), &[("reason", why)])
+        }
+    }
+}
+
+#[cfg(test)]
+mod room_message_tests {
+    use super::room_message_text;
+    use wordcraft_engine::collab::Notice;
+    use wordcraft_engine::{RoomMessage, StopReason};
+
+    /// The interface's literal templates and the engine's English text must not drift apart, so a
+    /// host without the catalog and one with it tell people the same thing.
+    #[test]
+    fn every_room_message_reads_as_the_engines_english() {
+        let mut all: Vec<RoomMessage> =
+            [Notice::Table, Notice::Object, Notice::Part, Notice::Document, Notice::Media].map(RoomMessage::Dropped).to_vec();
+        all.push(RoomMessage::MediaMissing);
+        all.push(RoomMessage::Stopped(StopReason::NewerSchema(7)));
+        all.push(RoomMessage::Stopped(StopReason::Internal("it broke".into())));
+        for m in all {
+            let shown = room_message_text(&m).replace(['\u{2068}', '\u{2069}'], "");
+            assert_eq!(shown, m.english());
+        }
+    }
+
+    #[test]
+    fn presence_is_told_with_names_and_places() {
+        use super::presence_text;
+        use wordcraft_engine::PresenceEvent::{Joined, Left};
+        let ann = || "Ann".to_owned();
+        assert!(presence_text(&Joined { name: ann(), paragraph: Some(3) }).contains("Ann"));
+        assert!(presence_text(&Joined { name: ann(), paragraph: Some(3) }).contains('3'));
+        assert!(presence_text(&Joined { name: ann(), paragraph: None }).contains("Ann"));
+        assert!(presence_text(&Left { name: ann() }).contains("Ann"));
     }
 }

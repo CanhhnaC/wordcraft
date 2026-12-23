@@ -88,7 +88,8 @@ pub use compare::para_block;
 use document::MediaIndex;
 pub use error::{DocError, Result};
 pub use missing::{MAX_MISSING_PICTURES, MissingPicture, MissingPictureReason, MissingPictures, picture_hash};
-pub use parts::{MAX_LINKED_BOXES, MAX_TEXT_BOX_INSET, NoteSeparators, Part, PartKind, PermRange, TEXT_BOX_INSET, TextBody, free_id};
+pub use parts::{ID_LANES, IdLane};
+pub use parts::{MAX_LINKED_BOXES, MAX_TEXT_BOX_INSET, NoteSeparators, Part, PartKind, PermRange, TEXT_BOX_INSET, TextBody, free_id, free_id_in};
 pub use position::{Path, Pos, StoryRef};
 pub use settings::{
     COMPAT_MODE_CURRENT, CoreProps, CustomProp, DEFAULT_GRID, DEFAULT_HYPHENATION_ZONE, LEGACY_COMPAT_MODE, OdfLayout, PagePicture, Settings, Source,
@@ -138,6 +139,11 @@ pub struct Document {
     /// by `==`).
     #[serde(skip)]
     media_index: MediaIndex,
+    /// Which of [`ID_LANES`] new part, comment and picture ids of this copy come from while the
+    /// document is co-edited, so two people adding at once rarely pick one id; never saved,
+    /// ignored by `==`.
+    #[serde(skip)]
+    pub id_lane: IdLane,
     /// Markup kept from the file it was opened from, for writing back what isn't edited (see
     /// [`kept`]); never saved, ignored by `==`.
     #[serde(skip)]

@@ -40,6 +40,8 @@ pub enum Error {
     Panic,
     /// The document nests tables or objects deeper than a room can hold.
     TooDeep,
+    /// A story in the room is longer than this replica reads.
+    TooBig,
 }
 
 impl Error {
@@ -56,6 +58,7 @@ impl fmt::Display for Error {
             Error::NotEmpty => write!(f, "the room already holds a document"),
             Error::Panic => write!(f, "co-editing hit an internal error"),
             Error::TooDeep => write!(f, "the document nests tables or objects deeper than co-editing can hold"),
+            Error::TooBig => write!(f, "a part of the document is longer than co-editing can hold"),
         }
     }
 }

@@ -1,7 +1,7 @@
 use super::block::{Block, Blocks, BoxBudget};
 use super::compare::{para_block, same_blocks, same_bytes, same_glossary, same_parts};
 use super::error::{DocError, Result};
-use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id};
+use super::parts::{ID_LANES, IdLane, MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id, free_id_in};
 use super::position::{Path, Pos, StoryRef};
 use super::props::VMerge;
 use super::settings::{CoreProps, CustomProp, Settings};
@@ -80,6 +80,7 @@ impl Document {
             passthrough: BTreeMap::new(),
             glossary: Vec::new(),
             media_index: MediaIndex::default(),
+            id_lane: IdLane::default(),
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
@@ -159,6 +160,7 @@ impl Document {
             passthrough,
             glossary,
             media_index: _,
+            id_lane: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -181,6 +183,7 @@ impl Document {
             passthrough: other_passthrough,
             glossary: other_glossary,
             media_index: _,
+            id_lane: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -475,7 +478,7 @@ impl Document {
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.
     pub fn try_add_part(&mut self, kind: PartKind, blocks: Blocks) -> Result<u32> {
-        let id = free_id(self.parts.keys().next_back().copied(), self.parts.keys().copied(), 1)
+        let id = free_id_in(self.id_lane, self.parts.keys().next_back().copied(), self.parts.keys().copied(), 1)
             .ok_or_else(|| DocError::Invalid("no free part id".into()))?;
         let mut part = Part { kind, blocks, body: TextBody::default() };
         if part.blocks.is_empty() {
@@ -1068,9 +1071,13 @@ impl Document {
         }
         let n = self.media.len().saturating_add(1);
         let mut i = n.max(ix.next);
+        if let Some(lane) = self.id_lane.0 {
+            i = i.saturating_add(ID_LANES as usize - i % ID_LANES as usize + lane as usize);
+        }
+        let step = if self.id_lane.0.is_some() { ID_LANES as usize } else { 1 };
         let mut key = format!("image{i}.{ext}");
         while self.media.contains_key(&key) {
-            i = i.saturating_add(1);
+            i = i.saturating_add(step);
             key = format!("image{i}.{ext}");
         }
         let bytes = Arc::new(bytes);
