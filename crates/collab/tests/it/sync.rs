@@ -173,22 +173,59 @@ fn deleting_a_paragraph_while_another_peer_types_in_it_keeps_the_typing() {
 }
 
 #[test]
-fn a_table_edited_by_two_peers_at_once_keeps_one_edit_and_says_so() {
+fn two_peers_typing_in_different_cells_of_one_table_keep_both() {
     let mut doc = Document::from_text("before\nafter");
     doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(2, 2, 400.0))).unwrap();
     let mut a = Peer::seed(doc);
     let mut b = Peer::join(&a);
-    let cell = |t: usize| Pos::new(StoryRef::Body, Path(vec![1, 0, t as u32, 0]), 0);
+    let cell = |r: usize, t: usize| Pos::new(StoryRef::Body, Path(vec![1, r as u32, t as u32, 0]), 0);
     a.edit(|d| {
-        d.insert_text(&cell(0), "from a", &plain()).unwrap();
+        d.insert_text(&cell(0, 0), "from a", &plain()).unwrap();
     });
     b.edit(|d| {
-        d.insert_text(&cell(1), "from b", &plain()).unwrap();
+        d.insert_text(&cell(1, 1), "from b", &plain()).unwrap();
     });
     exchange(&mut a, &mut b);
     assert!(a.doc.same_content(&b.doc));
-    assert!(a.notices.contains(&Notice::Table) || b.notices.contains(&Notice::Table));
+    assert!(a.notices.is_empty() && b.notices.is_empty());
+    let grid = |p: &Peer| -> Vec<String> {
+        let Block::Table(t) = &*p.doc.body[1] else { panic!("a table") };
+        t.rows
+            .iter()
+            .flat_map(|r| {
+                r.cells.iter().map(|c| {
+                    c.blocks
+                        .iter()
+                        .map(|b| match &**b {
+                            Block::Para(p) => p.text.clone(),
+                            Block::Table(_) => "<table>".into(),
+                        })
+                        .collect::<String>()
+                })
+            })
+            .collect()
+    };
+    assert_eq!(grid(&a), ["from a", "", "", "from b"]);
     assert_eq!(text(&a.doc), ["before", "<table>", "after"]);
+}
+
+#[test]
+fn two_peers_setting_one_cell_property_at_once_keep_one_and_say_so() {
+    let mut doc = Document::from_text("before\nafter");
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 2, 400.0))).unwrap();
+    let mut a = Peer::seed(doc);
+    let mut b = Peer::join(&a);
+    let shade = |p: &mut Peer, rgb: wordcraft_doc::Rgb| {
+        p.edit(|d| {
+            let Block::Table(t) = Arc::make_mut(&mut d.body[1]) else { panic!("a table") };
+            t.rows[0].cells[0].props.shading = Some(rgb);
+        })
+    };
+    shade(&mut a, wordcraft_doc::Rgb(255, 0, 0));
+    shade(&mut b, wordcraft_doc::Rgb(0, 0, 255));
+    exchange(&mut a, &mut b);
+    assert!(a.doc.same_content(&b.doc));
+    assert!(a.notices.contains(&Notice::Table) || b.notices.contains(&Notice::Table));
 }
 
 #[test]

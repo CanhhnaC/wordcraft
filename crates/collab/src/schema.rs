@@ -5,7 +5,7 @@
 //! body (Text)       the body story, flat: every paragraph's text then one BREAK character
 //! part:<id>-<peer>  (Text) a header, footer, note, comment or text box story, the same way
 //! parts (Map)       part id -> its kind and text box settings, and the root that holds its text
-//! tables (Map)      table id -> the whole table (phase 5: a table is one block)
+//! tbl:<T> (Map), rows:<T>, cols:<T> (MovableList), cell:<T>:<R>:<C> (Text)   a table: see the `table` module
 //! objects (Map)     object id -> an inline object (picture, field, bookmark...)
 //! styles, numbering, settings, comments (Map)   one entry per style, list, setting, comment
 //! media, files (Map)   media key or kept part name -> SHA-256 of bytes held outside the document
@@ -18,13 +18,14 @@
 //! [`K_OBJECT`]. Character formatting is one mark per property (`c:<field>`), so two people setting
 //! different properties on the same text both keep theirs. Mark values are the property's JSON.
 
-pub const SCHEMA: i64 = 2;
+pub const SCHEMA: i64 = 3;
 
 pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";
 pub(crate) const BODY: &str = "body";
 pub(crate) const PARTS: &str = "parts";
-pub(crate) const TABLES: &str = "tables";
+pub(crate) const TBL: &str = "tbl";
+pub(crate) const REVISIONS: &str = "revisions";
 pub(crate) const OBJECTS: &str = "objects";
 pub(crate) const STYLES: &str = "styles";
 pub(crate) const NUMBERING: &str = "numbering";

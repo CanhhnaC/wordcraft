@@ -3,9 +3,9 @@
 
 use wordcraft_doc::Pos;
 
-use crate::replica::Replica;
+use crate::replica::{Replica, Spot};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 /// Room presence is capped at 4 KiB; a caret is far smaller, and anything longer is refused.
 const MAX_BYTES: usize = 4096;
 
@@ -16,8 +16,8 @@ pub struct Caret {
     pub anchor: Pos,
 }
 
-fn put(out: &mut Vec<u8>, part: Option<(Vec<u8>, Vec<u32>, usize)>) {
-    let Some((cursor, inner, off)) = part else {
+fn put(out: &mut Vec<u8>, part: Option<Spot>) {
+    let Some(Spot { cursor, inner, off, cell }) = part else {
         out.extend_from_slice(&0u16.to_le_bytes());
         return;
     };
@@ -28,6 +28,9 @@ fn put(out: &mut Vec<u8>, part: Option<(Vec<u8>, Vec<u32>, usize)>) {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&(off as u64).to_le_bytes());
+    let cell = cell.unwrap_or_default();
+    out.extend_from_slice(&(cell.len().min(u16::MAX as usize) as u16).to_le_bytes());
+    out.extend_from_slice(&cell);
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -58,7 +61,7 @@ impl Reader<'_> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
-    fn part(&mut self) -> Option<Option<(Vec<u8>, Vec<u32>, usize)>> {
+    fn part(&mut self) -> Option<Option<Spot>> {
         let n = self.u16()? as usize;
         if n == 0 {
             return Some(None);
@@ -70,7 +73,9 @@ impl Reader<'_> {
             inner.push(self.u32()?);
         }
         let off = usize::try_from(self.u64()?).ok()?;
-        Some(Some((cursor, inner, off)))
+        let n = self.u16()? as usize;
+        let cell = self.take(n)?.to_vec();
+        Some(Some(Spot { cursor, inner, off, cell: (n > 0).then_some(cell) }))
     }
 }
 
@@ -79,8 +84,8 @@ impl Replica {
     /// (positions in the synced model).
     pub fn presence(&self, head: &Pos, anchor: &Pos) -> Vec<u8> {
         let mut out = vec![VERSION];
-        put(&mut out, self.cursor_bytes(head));
-        put(&mut out, if anchor == head { None } else { self.cursor_bytes(anchor) });
+        put(&mut out, self.spot(head));
+        put(&mut out, if anchor == head { None } else { self.spot(anchor) });
         out
     }
 
@@ -95,10 +100,9 @@ impl Replica {
         if r.u8()? != VERSION {
             return None;
         }
-        let (cursor, inner, off) = r.part()??;
-        let head = self.cursor_pos(&cursor, inner, off)?;
+        let head = self.spot_pos(r.part()??)?;
         let anchor = match r.part()? {
-            Some((cursor, inner, off)) => self.cursor_pos(&cursor, inner, off).unwrap_or_else(|| head.clone()),
+            Some(spot) => self.spot_pos(spot).unwrap_or_else(|| head.clone()),
             None => head.clone(),
         };
         Some(Caret { head, anchor })

@@ -40,6 +40,8 @@ const MEDIA_MISSING: &str = "Some pictures or files in this document have not ar
 pub enum StopReason {
     /// The room was written by a newer WordCraft whose schema this one can't read.
     NewerSchema(i64),
+    /// The room was written by an older WordCraft whose layout this one no longer reads.
+    OlderSchema(i64),
     /// The room refused a change or something inside co-editing failed; the text is for support.
     Internal(String),
 }
@@ -63,6 +65,9 @@ impl RoomMessage {
             RoomMessage::MediaMissing => MEDIA_MISSING.to_string(),
             RoomMessage::Stopped(StopReason::NewerSchema(v)) => {
                 format!("Co-editing stopped: the room was written by a newer WordCraft (schema {v}). Your copy is kept as it was.")
+            }
+            RoomMessage::Stopped(StopReason::OlderSchema(v)) => {
+                format!("Co-editing stopped: the room was written by an older WordCraft (schema {v}). Your copy is kept as it was.")
             }
             RoomMessage::Stopped(StopReason::Internal(why)) => format!("Co-editing stopped: {why}. Your copy is kept as it was."),
         }
@@ -121,7 +126,7 @@ pub(crate) struct Collab {
     rooms: Vec<CoEdit>,
     /// The number the next undo step's changes are tagged with in a room.
     next_step: i64,
-    /// How many times changes from elsewhere reached the model.
+    /// How many times changes from elsewhere arrived, shown in the model or not.
     remote: u64,
     /// For each undo step, `remote` when its undo or redo snapshot was taken: while nothing has
     /// arrived since, that snapshot is exactly what Undo or Redo must give back.
@@ -197,6 +202,8 @@ impl Session {
         replica.seed(&self.doc).map_err(|e| e.to_string())?;
         self.doc.kept = Default::default();
         self.doc.id_lane = lane_of(replica.peer());
+        Arc::make_mut(&mut self.doc.numbering).lane = self.doc.id_lane;
+        replica.set_lane(self.doc.id_lane);
         self.reset_history();
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
         self.verify_room("seed");
@@ -209,8 +216,10 @@ impl Session {
         if self.room().is_some() {
             return Err("This document is already co-edited.".into());
         }
-        let (replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
+        let (mut replica, mut doc) = Replica::join(link).map_err(|e| e.to_string())?;
         doc.id_lane = lane_of(replica.peer());
+        Arc::make_mut(&mut doc.numbering).lane = doc.id_lane;
+        replica.set_lane(doc.id_lane);
         self.set_document(doc);
         self.dirty = false;
         self.collab.rooms.push(CoEdit { doc: self.document_id, replica, stopped: None, read_only: false, participants: Vec::new(), missing: false });
@@ -405,8 +414,19 @@ impl Session {
         let mut doc = self.doc.clone();
         match self.collab.rooms[i].replica.apply(&mut doc, &mut positions) {
             Ok(s) => {
+                if s.arrived || s.changed {
+                    self.collab.remote += 1;
+                }
                 if s.changed {
                     self.take_remote(doc, positions);
+                }
+                if let Some(moved) = &s.revisions
+                    && let Some(m) = self.pending_move.as_mut()
+                {
+                    match moved.get(m.rev as usize).copied().flatten() {
+                        Some(now) => m.rev = now,
+                        None => self.pending_move = None,
+                    }
                 }
                 self.collab.messages.extend(s.notices.into_iter().map(|n: Notice| RoomMessage::Dropped(n)));
                 self.note_missing();
@@ -419,7 +439,6 @@ impl Session {
     /// Makes `doc`, the model with changes from elsewhere, the open document's: no undo step,
     /// and the positions the session holds where the text around them went.
     fn take_remote(&mut self, doc: Document, positions: Vec<Pos>) {
-        self.collab.remote += 1;
         self.doc = doc;
         self.put_positions(positions);
         self.column = None;
@@ -444,12 +463,13 @@ impl Session {
         let why = e.to_string();
         if let Some(c) = self.collab.rooms.get_mut(i) {
             c.stopped = Some(why.clone());
-            if matches!(e, Error::Schema(_)) {
+            if matches!(e, Error::Schema(_) | Error::OlderSchema(_)) {
                 c.read_only = true;
             }
         }
         let reason = match e {
             Error::Schema(v) => StopReason::NewerSchema(*v),
+            Error::OlderSchema(v) => StopReason::OlderSchema(*v),
             _ => StopReason::Internal(why),
         };
         self.collab.messages.push(RoomMessage::Stopped(reason));

@@ -11,12 +11,25 @@ use wordcraft_engine::{CollabLink, Session};
 
 const PARAGRAPHS: usize = 1_500;
 const WORDS: usize = 60;
+const TABLES: usize = 150;
 
 fn build(kind: &str) -> Document {
     let line = (0..WORDS).map(|w| format!("word{w}")).collect::<Vec<_>>().join(" ");
     let text = vec![line.as_str(); PARAGRAPHS].join("\n");
     let mut doc = Document::from_text(&text);
     if kind == "plain" {
+        return doc;
+    }
+    if kind == "tables" {
+        for t in 0..TABLES {
+            let at = (t * PARAGRAPHS / TABLES) + t;
+            doc.insert_block(
+                wordcraft_engine::doc::StoryRef::Body,
+                &wordcraft_engine::doc::Path::top(at),
+                wordcraft_engine::doc::Block::Table(wordcraft_engine::doc::Table::new(8, 6, 400.0)),
+            )
+            .unwrap();
+        }
         return doc;
     }
     let fonts = ["Arial", "Times New Roman", "Courier New", "Calibri"];
@@ -83,7 +96,8 @@ fn main() -> Result<(), String> {
         }
     }
     let mid = PARAGRAPHS / 2;
-    s.run("caret.set", &json!({"pos": {"story": "body", "path": [mid], "off": 0}})).map_err(|e| e.to_string())?;
+    let caret_path = if kind == "tables" { json!([(TABLES / 2) * PARAGRAPHS / TABLES + TABLES / 2, 2, 3, 0]) } else { json!([mid]) };
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": caret_path, "off": 0}})).map_err(|e| e.to_string())?;
     let mut bare = Vec::with_capacity(keys);
     for _ in 0..keys {
         let t = Instant::now();
@@ -103,21 +117,43 @@ fn main() -> Result<(), String> {
     for (_, bytes) in uploads {
         peer.collab_add_blob(bytes.to_vec());
     }
-    s.run("caret.set", &json!({"pos": {"story": "body", "path": [mid], "off": 0}})).map_err(|e| e.to_string())?;
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": caret_path, "off": 0}})).map_err(|e| e.to_string())?;
     let (mut whole, mut remote, mut size) = (Vec::new(), Vec::new(), 0usize);
+    let mut run_only = Vec::new();
     for _ in 0..keys {
         let t = Instant::now();
         s.run("text.insert", &json!({"text": "a"})).map_err(|e| e.to_string())?;
+        let ran = t.elapsed().as_secs_f64() * 1e3;
         let bytes = s.collab_take_local().ok_or("no update")?;
         whole.push(t.elapsed().as_secs_f64() * 1e3);
+        run_only.push(ran);
         size = bytes.len();
         let t = Instant::now();
         peer.collab_receive(&bytes);
         remote.push(t.elapsed().as_secs_f64() * 1e3);
     }
+    for queued in [1usize, 5, 20] {
+        let (mut frames, mut sync_ms) = (0usize, Vec::new());
+        for _ in 0..(keys / queued).max(3) {
+            for _ in 0..queued {
+                s.run("text.insert", &json!({"text": "a"})).map_err(|e| e.to_string())?;
+                let bytes = s.collab_take_local().ok_or("no update")?;
+                peer.collab_link().ok_or("no link")?.receive(&bytes);
+            }
+            let t = Instant::now();
+            peer.collab_sync();
+            sync_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            frames += 1;
+        }
+        let per_update: Vec<f64> = sync_ms.iter().map(|m| m / queued as f64).collect();
+        let _ = frames;
+        stats(&format!("{queued} queued: one frame"), sync_ms);
+        stats(&format!("{queued} queued: per update"), per_update);
+    }
     println!("{kind}: {} blocks, {} media, {keys} keystrokes, update {size} B", s.doc.body.len(), s.doc.media.len());
     stats("keystroke without a room", bare);
     stats("keystroke in a room (run + flush)", whole);
+    stats("  of which the command and its sync", run_only);
     stats("other person applies it", remote);
     Ok(())
 }

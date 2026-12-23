@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::props::{Align, CharProps};
 use crate::section::NumFormat;
-use crate::{DocError, free_id};
+use crate::{DocError, IdLane, free_id_in};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +111,10 @@ pub struct Num {
 pub struct Numbering {
     pub abstracts: Vec<AbstractNum>,
     pub nums: Vec<Num>,
+    /// Where this copy of a co-edited document takes new list ids from, so two people adding a
+    /// list at once do not both take the same id. Not part of the document.
+    #[serde(skip)]
+    pub lane: IdLane,
 }
 
 /// Borrowed definition lookups for a walk over immutable numbering. The first occurrence of
@@ -302,10 +306,10 @@ impl Numbering {
         self.try_add_levels(None, levels_for(kind))
     }
     /// A new list definition (`name`, `levels`) and a `num` for it; returns the `num` id. Both ids
-    /// are [`free_id`]s, so the largest ids a file can hold don't make them collide with its lists;
+    /// are [`free_id_in`](crate::free_id_in)s, so the largest ids a file can hold don't make them collide with its lists;
     /// an error, adding nothing, when they are all taken.
     pub fn try_add_levels(&mut self, name: Option<String>, levels: Vec<Level>) -> crate::Result<u32> {
-        let aid = free_id(self.abstracts.iter().map(|a| a.id).max(), self.abstracts.iter().map(|a| a.id), 0);
+        let aid = free_id_in(self.lane, self.abstracts.iter().map(|a| a.id).max(), self.abstracts.iter().map(|a| a.id), 0);
         let (Some(aid), Some(nid)) = (aid, self.free_num_id()) else { return Err(DocError::Invalid("no free list id".into())) };
         self.abstracts.push(AbstractNum { id: aid, name, levels, ..Default::default() });
         self.nums.push(Num { id: nid, abstract_id: aid, ..Default::default() });
@@ -313,7 +317,7 @@ impl Numbering {
     }
     /// A `num` id no list has (`num` 0 means "no list"), `None` when they are all taken.
     fn free_num_id(&self) -> Option<u32> {
-        free_id(self.nums.iter().map(|n| n.id).max(), self.nums.iter().map(|n| n.id), 1)
+        free_id_in(self.lane, self.nums.iter().map(|n| n.id).max(), self.nums.iter().map(|n| n.id), 1)
     }
     /// A new `num` that restarts numbering of an existing list (`None`: no such list, or list ids
     /// are all taken).
@@ -1089,6 +1093,7 @@ mod tests {
                 Num { id: 2, abstract_id: 99, level_overrides: vec![(0, override_level.clone())], ..Default::default() },
                 Num { id: 3, abstract_id: 8, level_overrides: vec![(0, override_level), (0, Level::default())], ..Default::default() },
             ],
+            ..Default::default()
         };
         let index = NumberingIndex::new(&n);
         for id in [0, 1, 2, 3, 7, 99, u32::MAX] {

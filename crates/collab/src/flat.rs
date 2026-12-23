@@ -17,6 +17,7 @@ use serde_json::Value;
 use wordcraft_doc::{Block, Blocks, CharProps, InlineObject, ParaProps, Paragraph, Run, SectionProps, Table};
 
 use crate::schema::{BREAK, K_BREAK, K_OBJECT, K_SECTION, K_TABLE, P_CHAR, P_MARK, P_PARA, PLACEHOLDER};
+use crate::table::{self, TableShape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tok {
@@ -82,12 +83,23 @@ pub(crate) struct Flat<'a> {
     /// Tables and inline objects by token index.
     pub tables: Vec<(usize, &'a Table)>,
     pub objects: Vec<(usize, &'a InlineObject)>,
+    /// Unshown tables by token index.
+    pub unshown: Vec<(usize, String)>,
     /// Tokens per block.
     pub lens: Vec<u32>,
 }
 
-pub(crate) fn flatten(blocks: &[Arc<Block>]) -> Flat<'_> {
-    let mut f = Flat { toks: Vec::new(), attrs: Vec::new(), tables: Vec::new(), objects: Vec::new(), lens: Vec::with_capacity(blocks.len()) };
+/// `unshown` gives the table id of a block that is the empty paragraph shown for a table's
+/// placeholder, which stays a placeholder of that table.
+pub(crate) fn flatten<'a>(blocks: &'a [Arc<Block>], unshown: &HashMap<*const Block, String>) -> Flat<'a> {
+    let mut f = Flat {
+        toks: Vec::new(),
+        attrs: Vec::new(),
+        tables: Vec::new(),
+        objects: Vec::new(),
+        unshown: Vec::new(),
+        lens: Vec::with_capacity(blocks.len()),
+    };
     let none: Arc<Attrs> = Arc::new(Vec::new());
     for b in blocks {
         let start = f.toks.len();
@@ -97,7 +109,14 @@ pub(crate) fn flatten(blocks: &[Arc<Block>]) -> Flat<'_> {
                 f.toks.push(Tok::Table);
                 f.attrs.push(none.clone());
             }
-            Block::Para(p) => flatten_para(p, &mut f),
+            Block::Para(p) => match unshown.get(&Arc::as_ptr(b)) {
+                Some(id) => {
+                    f.unshown.push((f.toks.len(), id.clone()));
+                    f.toks.push(Tok::Table);
+                    f.attrs.push(none.clone());
+                }
+                None => flatten_para(p, &mut f),
+            },
         }
         f.lens.push((f.toks.len() - start) as u32);
     }
@@ -149,6 +168,10 @@ fn flatten_para<'a>(p: &'a Paragraph, f: &mut Flat<'a>) {
     f.attrs.push(Arc::new(a));
 }
 
+fn table_attr<S: BuildHasher>(attrs: Option<&HashMap<String, LoroValue, S>>) -> Option<String> {
+    text_attr(attrs, K_TABLE).filter(|id| table::valid_id(id))
+}
+
 /// The tokens a slice of a story's text holds, with each token's table or object id.
 pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
     let mut toks = Vec::new();
@@ -157,7 +180,7 @@ pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
         let TextDelta::Insert { insert, attributes } = d else { continue };
         let a = attributes.as_ref();
         let brk = a.is_some_and(|a| a.contains_key(K_BREAK));
-        let table = text_attr(a, K_TABLE);
+        let table = table_attr(a);
         let object = text_attr(a, K_OBJECT);
         for c in insert.chars() {
             let (t, id) = if brk && c == BREAK {
@@ -178,16 +201,18 @@ pub(crate) fn tokens(delta: &[TextDelta]) -> (Vec<Tok>, Vec<Option<String>>) {
 
 /// What a parsed slice needs from the rest of the room.
 pub(crate) trait Lookup {
-    fn table(&self, id: &str) -> Option<Table>;
+    fn table(&self, id: &str) -> Option<(Table, TableShape)>;
     fn object(&self, id: &str) -> Option<InlineObject>;
+    /// Cell texts whose table a read just took out of the model.
+    fn gone(&self, _roots: Vec<String>) {}
 }
 
 /// The table or inline objects a block holds, by their ids in the room.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Default)]
 pub(crate) enum Ids {
     #[default]
     None,
-    Table(String),
+    Table(Box<TableShape>),
     Objects(Vec<String>),
 }
 
@@ -195,7 +220,7 @@ impl Ids {
     pub(crate) fn holds(&self, id: &str) -> bool {
         match self {
             Ids::None => false,
-            Ids::Table(t) => t == id,
+            Ids::Table(t) => t.id == id,
             Ids::Objects(o) => o.iter().any(|x| x == id),
         }
     }
@@ -253,7 +278,7 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
         let TextDelta::Insert { insert, attributes } = d else { continue };
         let a = attributes.as_ref();
         let brk = a.is_some_and(|a| a.contains_key(K_BREAK));
-        let table = text_attr(a, K_TABLE);
+        let table = table_attr(a);
         let object_id = text_attr(a, K_OBJECT);
         let object = object_id.as_deref().and_then(|id| look.object(id));
         let mut props: Option<CharProps> = None;
@@ -270,12 +295,18 @@ pub(crate) fn parse(delta: &[TextDelta], look: &dyn Lookup, whole: bool) -> Pars
                 if cur.toks > 0 {
                     finish(&mut out, &mut cur);
                 }
-                match look.table(id) {
-                    Some(t) => out.blocks.push(Arc::new(Block::Table(t))),
-                    None => out.blocks.push(Arc::new(Block::Para(Paragraph::new()))),
-                }
+                let shape = match look.table(id) {
+                    Some((t, shape)) => {
+                        out.blocks.push(Arc::new(Block::Table(t)));
+                        shape
+                    }
+                    None => {
+                        out.blocks.push(Arc::new(Block::Para(Paragraph::new())));
+                        TableShape::unshown(id)
+                    }
+                };
                 out.lens.push(1);
-                out.ids.push(Ids::Table(id.clone()));
+                out.ids.push(Ids::Table(Box::new(shape)));
                 continue;
             }
             cur.toks += 1;

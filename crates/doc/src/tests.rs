@@ -1415,3 +1415,12 @@ fn ids_in_a_lane_stay_in_it_and_never_reuse_one() {
     let k2 = d.add_media(vec![2], "png");
     assert_ne!(k1, k2);
 }
+
+#[test]
+fn dropping_a_revision_reference_leaves_no_two_alike_runs_side_by_side() {
+    let mut d = Document::from_text("plain");
+    let ins = CharProps { ins: Some(7), ..CharProps::default() };
+    d.insert_text(&Pos::body(0, 0), "tracked ", &ins).unwrap();
+    crate::rev_refs::rewrite_doc_revisions(&mut d, &|_| None);
+    assert_eq!(d.body[0].as_para().unwrap().runs.len(), 1);
+}

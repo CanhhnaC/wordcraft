@@ -43,6 +43,7 @@ pub mod para;
 pub mod picfx;
 pub mod props;
 pub mod resolve;
+pub mod rev_refs;
 pub mod section;
 pub mod shrink;
 pub mod smart_art;
