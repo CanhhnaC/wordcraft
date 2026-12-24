@@ -96,12 +96,59 @@ pub fn install_ui_fonts(ctx: &egui::Context, lang: Lang) -> Stack {
     stack
 }
 
+/// Which fonts of the document database the pickers' catalog was given ([`CatalogFeed::feed`]).
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct CatalogFeed {
+    /// The user fonts given, by their ids ([`wordcraft_fonts::FontDb::user_font_files`]).
+    user: Vec<u32>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl CatalogFeed {
+    /// Give `catalog` the bundled fonts and the fonts the user added, and mark it scanned. A
+    /// browser has no font folders and no thread to scan them on: left unscanned, the catalog lists
+    /// nothing and every font box asks for another frame each 100 ms, for as long as it is shown.
+    pub(crate) fn feed(&mut self, db: &wordcraft_fonts::FontDb, catalog: &craft::font_manager::Catalog) {
+        use craft::font_manager::craft_font_catalog::{Limits, Source};
+        let fonts = db.user_font_files();
+        if self.user.iter().any(|id| !fonts.iter().any(|(kept, _)| kept == id)) {
+            catalog.remove_added(Source::User);
+            self.user.clear();
+        }
+        // The database limited the user fonts when it took them.
+        let limits = Limits { max_added_faces: usize::MAX, ..Limits::default() };
+        for (id, bytes) in fonts {
+            if self.user.contains(&id) {
+                continue;
+            }
+            if let Err(e) = catalog.add_bytes(bytes.to_vec(), Source::User, &limits) {
+                log::warn!("a font the user added is not in the font lists: {e}");
+            }
+            self.user.push(id);
+        }
+        if !catalog.is_ready() {
+            for bytes in db.bundled_files() {
+                if let Err(e) = catalog.add_static(bytes, Source::Bundled) {
+                    log::warn!("a bundled font is not in the font lists: {e}");
+                }
+            }
+            catalog.rescan();
+        }
+    }
+}
+
 impl WordApp {
     /// Fonts were added or removed (a command, the web shell loading stored fonts): lay out
     /// again and refresh the font lists and their previews.
     pub(crate) fn watch_fonts(&mut self, ctx: &egui::Context) {
         let db = wordcraft_fonts::FontDb::global();
         let generation = db.generation();
+        #[cfg(target_arch = "wasm32")]
+        if generation != self.font_generation || !self.font_catalog().is_ready() {
+            let catalog = self.font_catalog();
+            self.catalog_feed.feed(db, &catalog);
+        }
         if generation == self.font_generation {
             return;
         }
@@ -119,6 +166,50 @@ mod tests {
     use craft::ui::fonts::{Sample, missing_glyphs};
 
     use super::*;
+
+    /// In a browser nothing scans, so an unfed catalog is never ready: the font boxes said "Loading"
+    /// for good and asked for another frame each 100 ms.
+    #[test]
+    fn a_browser_catalog_is_ready_and_lists_the_bundled_and_user_fonts() {
+        use craft::font_manager::Catalog;
+        use craft::font_manager::craft_font_catalog::{FontEnv, Os};
+
+        const FAMILY: &str = "Uifont Sans 3";
+        let mut font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        for (from, to) in [(utf16("Source Sans 3"), utf16(FAMILY)), (b"Source Sans 3".to_vec(), FAMILY.as_bytes().to_vec())] {
+            let mut i = 0;
+            while let Some(at) = font[i..].windows(from.len()).position(|w| w == from) {
+                font[i + at..i + at + to.len()].copy_from_slice(&to);
+                i += at + to.len();
+            }
+        }
+
+        let db = wordcraft_fonts::FontDb::with_font_dirs(Vec::new());
+        // What the catalog is in a browser: no folders and no font service.
+        let catalog = Catalog::new(FontEnv { os: Os::None, ..Default::default() }).with_font_service(false);
+        let lists = |family: &str| catalog.families().iter().any(|f| f == family);
+        let mut feed = CatalogFeed::default();
+        assert!(!catalog.is_ready());
+
+        feed.feed(&db, &catalog);
+        assert!(catalog.is_ready(), "a font box asks for no more frames");
+        for family in ["Inter", "JetBrains Mono", "Source Sans 3", "Source Serif 4"] {
+            assert!(lists(family), "{family} is listed");
+        }
+
+        db.install_font("Uifont-Regular.ttf", &font).unwrap();
+        feed.feed(&db, &catalog);
+        assert!(lists(FAMILY), "a font the user added is listed");
+        let faces = catalog.faces().len();
+        feed.feed(&db, &catalog);
+        assert_eq!(catalog.faces().len(), faces, "no font is given twice");
+
+        db.remove_user_font(FAMILY).unwrap();
+        feed.feed(&db, &catalog);
+        assert!(!lists(FAMILY), "a font the user removed is not listed");
+        assert!(lists("Inter"), "the bundled fonts stay");
+    }
 
     /// A name in every script the app ships must draw in the window caption, comments and the
     /// recent list, which use the interface faces.

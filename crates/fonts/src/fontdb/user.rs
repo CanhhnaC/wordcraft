@@ -438,6 +438,21 @@ impl FontDb {
         self.read_user().fonts.clone()
     }
 
+    /// The bytes of the fonts the user added, in the order added, each with an id that no other
+    /// font added in this run has.
+    pub fn user_font_files(&self) -> Vec<(u32, Arc<Vec<u8>>)> {
+        let user = self.read_user();
+        let faces = self.read_faces();
+        let file = |font: &UserFont| {
+            let id = *font.face_ids.first()?;
+            match &faces.iter().find(|f| f.id == id)?.bytes {
+                FontBytes::Owned(bytes) => Some((id, Arc::clone(bytes))),
+                FontBytes::Static(_) => None,
+            }
+        };
+        user.fonts.iter().filter_map(file).collect()
+    }
+
     /// The folder user fonts are stored in, if any ([`FontDb::load_user_fonts`]).
     pub fn user_font_dir(&self) -> Option<PathBuf> {
         self.read_user().dir.clone()

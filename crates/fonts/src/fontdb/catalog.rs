@@ -25,6 +25,19 @@ impl FontDb {
         v
     }
 
+    /// The font files built into the app that this database holds, each once.
+    pub fn bundled_files(&self) -> Vec<&'static [u8]> {
+        let mut files: Vec<&'static [u8]> = Vec::new();
+        for face in self.read_faces().iter() {
+            if let FontBytes::Static(bytes) = face.bytes
+                && !files.iter().any(|f| std::ptr::eq(*f, bytes))
+            {
+                files.push(bytes);
+            }
+        }
+        files
+    }
+
     /// Every name [`FontDb::has_family`] accepts, lowercased: [`FontDb::families`] plus the
     /// localized family names and the full and PostScript face names of loaded and cataloged
     /// faces. Kept until the generation, the loaded face count or the font folder scan changes,
