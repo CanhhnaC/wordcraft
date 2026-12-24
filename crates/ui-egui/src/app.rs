@@ -153,6 +153,8 @@ impl WordApp {
             file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
+            #[cfg(target_arch = "wasm32")]
+            catalog_feed: fonts::CatalogFeed::default(),
             #[cfg(test)]
             font_catalog: None,
             recovery_seen: false,

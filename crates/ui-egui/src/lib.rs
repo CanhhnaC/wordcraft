@@ -479,6 +479,9 @@ pub struct WordApp {
     /// The font database's [`generation`](wordcraft_fonts::FontDb::generation) last seen: when
     /// fonts are added or removed (by any route) the font lists and the layout are refreshed.
     font_generation: u64,
+    /// The fonts the pickers' catalog was given: in a browser it finds none itself.
+    #[cfg(target_arch = "wasm32")]
+    catalog_feed: app::fonts::CatalogFeed,
     /// Test-only catalog override so UI tests list only fixed `assets/fonts/` without scanning
     /// the host's system fonts.
     #[cfg(test)]

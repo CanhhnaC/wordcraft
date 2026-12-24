@@ -170,6 +170,8 @@ impl WordApp {
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            #[cfg(target_arch = "wasm32")]
+                catalog_feed: _,
             #[cfg(test)]
                 font_catalog: _,
             updates_rt: _,
